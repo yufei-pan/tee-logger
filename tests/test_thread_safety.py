@@ -166,6 +166,7 @@ def test_a_short_write_leaves_no_partial_member(tmp_path, backend):
     path = Path(tl.logFileName)
     close_tee_logger(tl)
     assert len(errors) == 1 and "wrote" in str(errors[0][1]), errors
+    assert "the disk may be full" in str(errors[0][1]), errors  # the kernel reports no ENOSPC after the cut
     text = read_log_text(path)  # the whole file decodes
     assert "before the disk filled up" in text and "after space was freed" in text
     assert "lost to the full disk" not in text

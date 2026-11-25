@@ -816,7 +816,8 @@ class _CompressedFileHandler(_LogFileHandler):
                     # a full disk: cut the partial member, which would hide everything
                     # appended after it from the decompressors
                     os.ftruncate(self.stream.fileno(), self.stream.tell() - written)
-                    raise OSError(f'wrote {written} of {len(data)} bytes')
+                    # after the cut the kernel reports no ENOSPC, so the message says the cause
+                    raise OSError(f'wrote {written} of {len(data)} bytes (the disk may be full)')
             except Exception:
                 # Reported here rather than raised: logging.shutdown ignores what flush()
                 # raises, and the report must not stop the flusher (a closed stderr).
