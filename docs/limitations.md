@@ -126,3 +126,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   log gives now.
 - Revisit when: 6.49.
 - Noted: 2026-11-24, the 6.48 build; a deferral, not asked.
+
+### A signal handler's midnight switch scans the log folder inside the code it interrupted
+- Kind: deferred (6.49)
+- What the operator sees: when a signal handler logs the first record after midnight on a day with a folder
+  to compress or delete, and the code it interrupted was writing to stdout, the folder scan's "Compressing log
+  dir" line fails: `[ERROR] Failed to scan ... for old logs: reentrant call inside <_io.BufferedWriter>` on
+  stderr, and that day's cleanup waits for the next midnight. 6.47 the same.
+- Why: the switch scans the folder before it starts the cleanup thread, a shape left from the process pool
+  that thread replaced.
+- Plan (6.49): the cleanup thread does the scan too, so a record only starts the thread; tests wait for the
+  cleanup a start begins. Tried on 6.48: the stdout case then cleans up, and the scan cannot hang on a lock
+  the interrupted code holds.
+- Revisit when: 6.49.
+- Noted: 2026-11-25, the 6.48 re-review; a deferral, not asked.
