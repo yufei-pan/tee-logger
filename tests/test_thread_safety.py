@@ -3,6 +3,7 @@ import decimal
 import errno
 import fractions
 import gc
+import io
 import logging
 import os
 import signal
@@ -1210,3 +1211,85 @@ def test_a_rollover_does_not_wait_for_the_logging_module_lock(tmp_path, monkeypa
     close_tee_logger(tl)
     assert finished, "the rollover waited for logging's module lock"
     assert "after-midnight" in read_log_text(second)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
+def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp_path, monkeypatch):
+    # 6.47 wrote a plain binary log through a BufferedWriter: a signal handler that logged while
+    # the main thread was inside its write met "reentrant call", and its record was lost. The
+    # signal is sent from inside the file's raw write, the window the real one lands in.
+    real_fdopen = os.fdopen
+    armed, sent = [], []
+
+    class SignalingFileIO(io.FileIO):
+        def write(self, data):
+            if armed and not sent:
+                sent.append(True)
+                os.kill(os.getpid(), signal.SIGUSR1)  # the handler runs before this write returns
+            return super().write(data)
+
+    def fdopen(fd, mode="r", buffering=-1, **kwargs):
+        if "b" not in mode:
+            return real_fdopen(fd, mode, buffering, **kwargs)
+        raw = SignalingFileIO(fd, "w")  # the fd is already O_APPEND; "w" on an fd truncates nothing
+        return raw if buffering == 0 else io.BufferedWriter(raw)
+
+    errors = io.StringIO()
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    tl = make_tee_logger(tmp_path)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    path = tl.logFileName
+    old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.info("from-signal-handler"))
+    armed.append(True)
+    try:
+        tl.info("main-thread")
+    finally:
+        signal.signal(signal.SIGUSR1, old)
+    close_tee_logger(tl)
+    text = read_log_text(path)
+    assert sent
+    assert not errors.getvalue(), errors.getvalue()
+    for msg in ("main-thread", "from-signal-handler"):
+        assert text.count(msg) == 1, text
+    assert sorted(line.rsplit("] ", 1)[1] for line in text.splitlines()[1:]) == ["from-signal-handler", "main-thread"], text
+
+
+def test_a_plain_log_finishes_a_short_write(tmp_path):
+    # unbuffered, a write can take fewer bytes than it is given (a full disk); emit() writes the rest
+    tl = make_tee_logger(tmp_path)
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    real = handler.stream
+
+    class Short:
+        def write(self, data):
+            return real.write(data[:5])
+
+        def flush(self):
+            real.flush()
+
+    handler.stream = Short()
+    tl.info("a record written five bytes at a time")
+    handler.stream = real
+    close_tee_logger(tl)
+    assert read_log_text(tl.logFileName).count("a record written five bytes at a time\n") == 1
+
+
+@pytest.mark.parametrize("child", ["", ".worker"])
+def test_a_record_through_the_stdlib_logger_switches_to_the_new_days_file(tmp_path, monkeypatch, child):
+    # 6.47 checked the day only in teeLogger's own calls: a program that logged through the
+    # stdlib logger (programName or a child of it) kept writing yesterday's file
+    tl = make_tee_logger(tmp_path)
+    first = tl.logFileName
+    tl.info("before-midnight")
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    logging.getLogger(tl.name + child).warning("after-midnight", extra={"callerFileLocation": "x"})
+    monkeypatch.undo()
+    second = tl.logFileName
+    close_tee_logger(tl)
+    assert second != first
+    assert "after-midnight" not in read_log_text(first)
+    text = read_log_text(second)
+    assert text.count("after-midnight") == 1 and text.count("Continued from") == 1, text
