@@ -122,6 +122,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   default, binary, path first.
 - Plan (6.49): open a text-mode plain log unbuffered too and encode each line in `emit()` (the log's encoding,
   strict errors as now, `\n` turned into `os.linesep` as the text layer does), so both modes take the one write
-  path; check `\r\n` on Windows and the strict-encoding error a text log gives now.
+  path (the cut of a short write included, 6.48); check `\r\n` on Windows and the strict-encoding error a text
+  log gives now.
 - Revisit when: 6.49.
 - Noted: 2026-11-24, the 6.48 build; a deferral, not asked.

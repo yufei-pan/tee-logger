@@ -620,8 +620,8 @@ class _LogFileHandler(logging.FileHandler):
         """Write to ``filename`` from now on; what was logged before goes to the old file.
 
         It holds the handler lock, which every record takes, so each record lands
-        in one file or the other. A plain log's buffered write that fails, or a close
-        that fails, goes to ``report``.
+        in one file or the other. A failed flush (the buffered writes of a text-mode plain
+        log) or a failed close goes to ``report``.
         """
         self.acquire()
         try:
