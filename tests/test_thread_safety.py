@@ -1285,12 +1285,17 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
 class ShortWrites:
     """Wraps a plain log's file; each write puts only its first ``size`` bytes on disk, as write() does when the disk fills up partway through."""
 
-    def __init__(self, real, size=5):
+    def __init__(self, real, size=5, interrupt=None):
         self.real = real
         self.size = size
+        self.interrupt = interrupt  # run once, right after the first write: where a signal handler could run
 
     def write(self, data):
-        return self.real.write(data[: self.size])
+        written = self.real.write(data[: self.size])
+        interrupt, self.interrupt = self.interrupt, None
+        if interrupt is not None:
+            interrupt()
+        return written
 
     def __getattr__(self, name):
         return getattr(self.real, name)
@@ -1323,6 +1328,35 @@ def test_a_plain_log_cuts_back_a_short_write(tmp_path):
     assert len(errors) == 1 and "wrote 5 of" in str(errors[0][1]), errors
     assert "the disk may be full" in str(errors[0][1]), errors  # the kernel reports no ENOSPC after the cut
     assert _record_messages(read_log_text(tl.logFileName)) == ["before the disk filled up", "after space was freed"]
+
+
+def test_a_short_write_is_cut_in_the_file_it_went_to_not_the_new_days(tmp_path, monkeypatch):
+    # a signal handler that logs the first record after midnight switches the handler to the new
+    # day's file inside the write; the cut must then not trim the new file by the bytes of the old one
+    tl = make_tee_logger(tmp_path)
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    errors = _record_errors(handler)
+    tl.info("before-midnight")
+    first = Path(tl.logFileName)
+    later = time.time() + 2 * 86400
+
+    def after_midnight():
+        monkeypatch.setattr(time, "time", lambda: later)
+        tl.info("after-midnight")
+
+    real = handler.stream
+    handler.stream = ShortWrites(real, interrupt=after_midnight)
+    tl.info("during-write")
+    tl.info("next-record")
+    monkeypatch.undo()
+    second = Path(tl.logFileName)
+    close_tee_logger(tl)
+    assert second != first
+    assert errors  # the interrupted record is reported lost
+    text = read_log_text(second)
+    assert "Continued from" in text.splitlines()[0]  # _record_messages skips a file's first line
+    assert _record_messages(text) == ["after-midnight", "next-record"]  # every line whole
+    assert "before-midnight" in read_log_text(first)
 
 
 _FSIZE_SCRIPT = """

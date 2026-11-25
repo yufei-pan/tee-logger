@@ -1011,11 +1011,12 @@ class teeLogger:
                 # formatted before the stream is looked up: a record whose __str__ logs the
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
-                written = self.stream.write(line)  # one write per record (issue 35046)
+                stream = self.stream  # a signal handler's midnight switch may replace it during the write
+                written = stream.write(line)  # one write per record (issue 35046)
                 if written < len(line):
                     # an unbuffered write can be short (a full disk): cut the partial line, so
-                    # the next record does not start in the middle of it
-                    os.ftruncate(self.stream.fileno(), self.stream.tell() - written)
+                    # the next record does not start in the middle of it; in the file written to
+                    os.ftruncate(stream.fileno(), stream.tell() - written)
                     # after the cut the kernel reports no ENOSPC, so the message says the cause
                     raise OSError(f'wrote {written} of {len(line)} bytes (the disk may be full)')
                 self.flush()
