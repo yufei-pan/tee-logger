@@ -1217,9 +1217,10 @@ def test_a_rollover_does_not_wait_for_the_logging_module_lock(tmp_path, monkeypa
 def test_a_rollover_does_not_wait_for_strptimes_lock(tmp_path, monkeypatch):
     # A signal handler that logs the first record after midnight does the switch inside whatever
     # its thread was doing, a strptime call included. strptime holds a lock that is not
-    # reentrant for the whole call, so a folder scan that also takes it waits for itself: 6.47
-    # and 6.48 hung at the 3 ms days of the stress. Held here by this thread, the logging one
-    # is another: it waits, if the scan takes the lock, until this one lets go.
+    # reentrant while it checks the locale and looks up the format, so a folder scan that also
+    # takes it waits for itself: 6.47 hung at the 3 ms days of the stress. Held here by this
+    # thread, the logging one is another: it waits, if the scan takes the lock, until this one
+    # lets go.
     import _strptime
 
     lock = getattr(_strptime, "_cache_lock", None)
