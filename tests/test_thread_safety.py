@@ -998,7 +998,7 @@ class Clock:  # midnight comes when the test says so; A parks in its switch (6.4
         if who == "A" and where == "_rollover":
             step["a_in"].set()
             step["go_a"].wait(10)
-        if who == "B" and where == "log_with_caller_info" and step["go_b"].is_set():
+        if who == "B" and where == "_switch_day" and step["go_b"].is_set():
             step["b_checked"].set()
         return real_time.time() + sum(later)
 

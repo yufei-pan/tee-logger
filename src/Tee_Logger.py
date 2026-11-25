@@ -1277,8 +1277,6 @@ class teeLogger:
         """
         if self.noLog:
             return
-        if time.time() >= self._next_rollover:
-            self._rollover()
         if callerStackDepth is ...:
             callerStackDepth = self.callerStackDepth
         filename, lineno = getCallerInfo(i=callerStackDepth)
