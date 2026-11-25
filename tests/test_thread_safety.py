@@ -1354,6 +1354,26 @@ def test_a_record_through_the_stdlib_logger_switches_to_the_new_days_file(tmp_pa
     assert text.count("after-midnight") == 1 and text.count("Continued from") == 1, text
 
 
+@pytest.mark.parametrize("how", ["teeLogger", "stdlib"])
+def test_the_continued_from_line_names_this_module_as_its_caller(tmp_path, monkeypatch, how):
+    # the line is the module's own, whichever record made the switch: 6.47 gave it the caller of
+    # the teeLogger call that switched, and a stdlib record's switch gave it logging's own file
+    import re
+
+    tl = make_tee_logger(tmp_path)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    if how == "teeLogger":
+        tl.info("after-midnight")
+    else:
+        logging.getLogger(tl.name + ".worker").info("after-midnight")
+    monkeypatch.undo()
+    second = tl.logFileName
+    close_tee_logger(tl)
+    (line,) = [l for l in read_log_text(second).splitlines() if "Continued from" in l]
+    assert re.search(r"\[Tee_Logger:\d+ *\] Continued from", line), line
+
+
 def test_a_record_through_the_stdlib_logger_is_written_with_its_caller(tmp_path):
     # 6.47's format needed teeLogger's own caller field: a stdlib record without it was dropped
     # with a logging error
