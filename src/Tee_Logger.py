@@ -1225,7 +1225,10 @@ class teeLogger:
             try:
                 if kind.startswith(('.compressing-', '.deleting-')) and now - os.path.getmtime(currentPath) < _STALE_SECONDS:
                     continue  # another process is working on it right now
-                age = now - datetime.datetime.strptime(day, '%Y-%m-%d').timestamp()
+                # not strptime, which holds a module lock while it parses: a signal handler that logs the
+                # first record after midnight runs this scan inside a strptime call of the thread it
+                # interrupted, and would wait for that lock forever
+                age = now - datetime.datetime(*map(int, day.split('-'))).timestamp()
             except (OSError, ValueError) as e:  # ValueError: not a real date, e.g. 2020-13-45
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
                 continue

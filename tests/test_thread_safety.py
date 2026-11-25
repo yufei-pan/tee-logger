@@ -1214,6 +1214,31 @@ def test_a_rollover_does_not_wait_for_the_logging_module_lock(tmp_path, monkeypa
     assert "after-midnight" in read_log_text(second)
 
 
+def test_a_rollover_does_not_wait_for_strptimes_lock(tmp_path, monkeypatch):
+    # A signal handler that logs the first record after midnight does the switch inside whatever
+    # its thread was doing, a strptime call included. strptime holds a lock that is not
+    # reentrant for the whole call, so a folder scan that also takes it waits for itself: 6.47
+    # and 6.48 hung at the 3 ms days of the stress. Held here by this thread, the logging one
+    # is another: it waits, if the scan takes the lock, until this one lets go.
+    import _strptime
+
+    lock = getattr(_strptime, "_cache_lock", None)
+    if lock is None:  # pragma: no cover - a Python whose strptime has no such lock
+        pytest.skip("_strptime has no _cache_lock")
+    tl = make_tee_logger(tmp_path)
+    tl.info("before-midnight")
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    with lock:
+        # a few seconds: the switch takes milliseconds when it works, and only a failing run waits this out
+        finished = _log_in_thread(tl, "after-midnight", timeout=5)
+    monkeypatch.undo()
+    second = Path(tl.logFileName)
+    close_tee_logger(tl)
+    assert finished, "the rollover waited for strptime's lock"
+    assert "after-midnight" in read_log_text(second)
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
 def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp_path, monkeypatch):
     # 6.47 wrote a plain binary log through a BufferedWriter: a signal handler that logged while
