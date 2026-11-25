@@ -613,7 +613,7 @@ class _LogFileHandler(logging.FileHandler):
     def _open(self):
         # a binary log unbuffered (a text one keeps its buffered writer): a signal handler that
         # logs while this thread is inside a write met BufferedWriter's "reentrant call" and
-        # lost its record; a raw write has no such check, and emit() finishes a short one
+        # lost its record; a raw write has no such check, and emit() cuts back a short one
         return _open_append_nofollow(self.baseFilename, self.mode, self.encoding, buffering=0)
 
     def switch_to(self, filename, report):
@@ -1010,9 +1010,11 @@ class teeLogger:
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
                 written = self.stream.write(line)  # one write per record (issue 35046)
-                while written < len(line):  # an unbuffered write can be short (a full disk)
-                    line = line[written:]
-                    written = self.stream.write(line)
+                if written < len(line):
+                    # an unbuffered write can be short (a full disk): cut the partial line, so
+                    # the next record does not start in the middle of it
+                    os.ftruncate(self.stream.fileno(), self.stream.tell() - written)
+                    raise OSError(f'wrote {written} of {len(line)} bytes')
                 self.flush()
             except RecursionError:  # See issue 36272
                 raise

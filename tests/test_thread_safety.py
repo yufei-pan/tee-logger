@@ -1256,24 +1256,83 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
     assert sorted(line.rsplit("] ", 1)[1] for line in text.splitlines()[1:]) == ["from-signal-handler", "main-thread"], text
 
 
-def test_a_plain_log_finishes_a_short_write(tmp_path):
-    # unbuffered, a write can take fewer bytes than it is given (a full disk); emit() writes the rest
+class ShortWrites:
+    """Wraps a plain log's file; each write puts only its first ``size`` bytes on disk, as write() does when the disk fills up partway through."""
+
+    def __init__(self, real, size=5):
+        self.real = real
+        self.size = size
+
+    def write(self, data):
+        return self.real.write(data[: self.size])
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def _record_messages(text):
+    """The message of each line after the Starting line; a line that is not one whole record fails."""
+    import re
+
+    lines = text.splitlines()[1:]
+    found = [re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\w+\s*\] \[[^\]]*\] (.*)", line) for line in lines]
+    assert all(found), lines
+    return [match.group(1) for match in found]
+
+
+def test_a_plain_log_cuts_back_a_short_write(tmp_path):
+    # unbuffered, a write can take fewer bytes than it is given (a full disk): the partial line
+    # is cut back, so the next record does not start in the middle of it (6.48 first wrote the
+    # rest, which a full disk refuses, and the next record was glued to the half line)
     tl = make_tee_logger(tmp_path)
     (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    errors = _record_errors(handler)
+    tl.info("before the disk filled up")
     real = handler.stream
-
-    class Short:
-        def write(self, data):
-            return real.write(data[:5])
-
-        def flush(self):
-            real.flush()
-
-    handler.stream = Short()
-    tl.info("a record written five bytes at a time")
+    handler.stream = ShortWrites(real)
+    tl.info("lost to the full disk")
     handler.stream = real
+    tl.info("after space was freed")
     close_tee_logger(tl)
-    assert read_log_text(tl.logFileName).count("a record written five bytes at a time\n") == 1
+    assert len(errors) == 1 and "wrote 5 of" in str(errors[0][1]), errors
+    assert _record_messages(read_log_text(tl.logFileName)) == ["before the disk filled up", "after space was freed"]
+
+
+_FSIZE_SCRIPT = """
+import os, resource, signal, sys
+sys.path[:0] = [SRC, TESTS]
+from log_utils import close_tee_logger, make_tee_logger
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # a write past the limit then fails instead of killing us
+tl = make_tee_logger(ROOT)
+tl.info("before")
+size = os.path.getsize(tl.logFileName)
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (size + 40, hard))  # the next record gets 40 bytes of its 100+
+tl.info("x" * 100)
+tl.info("y" * 100)
+resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+tl.info("after")
+close_tee_logger(tl)
+sys.stdout.write(open(tl.logFileName, encoding="utf-8").read())
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a write past RLIMIT_FSIZE is short on Linux")
+def test_a_real_short_write_leaves_whole_lines(tmp_path):
+    # the kernel's own short write, on a regular file: a size limit stops a write partway. Run
+    # apart, as the limit applies to the whole process.
+    import subprocess
+
+    tests = Path(__file__).resolve().parent
+    script = tmp_path / "fsize.py"
+    script.write_text(
+        f"SRC, TESTS, ROOT = {str(tests.parent / 'src')!r}, {str(tests)!r}, {str(tmp_path)!r}\n" + _FSIZE_SCRIPT,
+        encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert proc.stderr.decode().count("wrote 40 of") == 2, proc.stderr.decode()  # one logging error per record
+    assert _record_messages(proc.stdout.decode()) == ["before", "after"], proc.stdout.decode()
 
 
 @pytest.mark.parametrize("child", ["", ".worker"])
