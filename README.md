@@ -57,8 +57,7 @@ Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record.
-- A signal handler that logs to a plain (uncompressed) log can lose its record when the signal lands while the main thread writes the log. Planned for 6.48.
-- A program that logs only through the stdlib logger of `programName` (or a child logger of it) does not switch to the new day's file at midnight: only teeLogger's own methods do. Planned for 6.48.
+- With `binary_mode=False`, a signal handler that logs to a plain (uncompressed) log can lose its record when the signal lands while the main thread writes the log. Planned for 6.49.
 
 Disable file logging:
 
@@ -178,6 +177,11 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.48 from 6.47
+
+- A signal handler that logs to a plain (uncompressed) log no longer loses its record, with a `reentrant call` traceback, when the signal lands while the main thread writes the log: a binary plain log (the default) is written unbuffered. `binary_mode=False` still can (planned for 6.49).
+- Records logged through the stdlib logger of `programName`, or a child logger of it, switch to the new day's file at midnight, and are written with their caller (`[file:line]`); 6.47 kept them in the previous day's file until a teeLogger method ran, and dropped a record without teeLogger's caller field with a logging error. Nothing to change.
 
 ## Upgrading to 6.47 from 6.46
 

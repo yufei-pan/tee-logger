@@ -111,34 +111,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
 
-### A signal handler that logs to a plain log can lose its record while the main thread writes
-- Kind: deferred (6.48)
-- What the operator sees: a plain (uncompressed) log, a signal handler that logs, and a signal that lands while
-  the main thread is inside a write of the log file: the handler's record is not written, and a logging traceback
-  (`RuntimeError: reentrant call inside <_io.BufferedWriter>`) goes to stderr. Shown by a stress (a separate
-  process sent a signal every 0 to 0.5 ms while 4 threads logged flat out): 22 to 37 handler records lost out of
-  1,285 to 3,475 handler calls per run, in 6.46 and 6.47 alike, on Python 3.6, 3.9, 3.11 and 3.14. A real program
-  is exposed far less, as its signals are rarer and its writes shorter. Compressed logs are not affected (0 lost in
-  the same stress).
-- Why: found by the 6.47 final review's stress (2026-11-23); the same in 6.46, so not a hold for 6.47.
-- Plan (6.48): the plain handler writes and flushes every record anyway, so open a plain binary log unbuffered
-  (`buffering=0` in `_LogFileHandler._open`), as the compressed handler's file is. On a scratch copy with that
-  one line the same stress had 0 lost and 0 errors on 3.6, 3.11 and 3.14. The build checks short writes (an
-  unbuffered write may return fewer bytes than it was given) and `binary_mode=False`.
-- Revisit when: 6.48.
-- Noted: 2026-11-23, lead L1 of the 6.47 final review; a deferral, not asked.
-
-### Records that reach the log handler through the stdlib logger never switch to the new day's file
-- Kind: deferred (6.48)
-- What the operator sees: only teeLogger's own methods check the day (`log_with_caller_info`). A program that
-  logs through the stdlib logger named `programName`, or a child logger of it (`programName.worker`), keeps
-  writing to the previous day's file after midnight until its first call of a teeLogger method; a process that
-  never makes one never switches. Read in the code, not run; the same in 6.46 and earlier.
-- Why: found by the second opinion on the 6.47 final review (2026-11-23); not a hold, the same in 6.46.
-- Plan (6.48): two routes weighed. (a) Check the day where every record passes, in a filter of the file handler:
-  `Handler.handle` runs filters before it takes the handler's lock, so `_rollover()` takes the lock as it does
-  now, about 4 lines and a test, and `emit()`, whose order 6.47 settled, is untouched. (b) Say in the README that
-  only teeLogger's own calls switch: no code, but the gap stays. Take (a), unless the build finds the filter
-  recursing through `_rollover()`'s own `Continued from` record or slowing a record; then (b).
-- Revisit when: 6.48.
-- Noted: 2026-11-23, lead 1 of the 6.47 final review's docs second opinion; a deferral, not asked.
+### A signal handler that logs to a text-mode plain log can lose its record while the main thread writes
+- Kind: deferred (6.49)
+- What the operator sees: with `binary_mode=False`, a plain (uncompressed) log, a signal handler that logs, and a
+  signal that lands while the main thread is inside a write of the log file: the handler's record is not written,
+  and a logging traceback (`RuntimeError: reentrant call inside <_io.BufferedWriter>`) goes to stderr. A binary
+  plain log, the default, is written unbuffered since 6.48 and does not lose it (0 lost in the stress that lost 21
+  to 22 records on 6.47); compressed logs never did.
+- Why: a text log is a `TextIOWrapper` over a buffered writer, which cannot be opened unbuffered; 6.48 fixed the
+  default, binary, path first.
+- Plan (6.49): open a text-mode plain log unbuffered too and encode each line in `emit()` (the log's encoding,
+  strict errors as now, `\n` turned into `os.linesep` as the text layer does), so both modes take the one write
+  path; check `\r\n` on Windows and the strict-encoding error a text log gives now.
+- Revisit when: 6.49.
+- Noted: 2026-11-24, the 6.48 build; a deferral, not asked.
