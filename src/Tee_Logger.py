@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.47'
+version = '6.48'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -611,7 +611,10 @@ class _LogFileHandler(logging.FileHandler):
     """A teeLogger log file: opened without following symlinks, and switched at midnight."""
 
     def _open(self):
-        return _open_append_nofollow(self.baseFilename, self.mode, self.encoding)
+        # a binary log unbuffered (a text one keeps its buffered writer): a signal handler that
+        # logs while this thread is inside a write met BufferedWriter's "reentrant call" and
+        # lost its record; a raw write has no such check, and emit() finishes a short one
+        return _open_append_nofollow(self.baseFilename, self.mode, self.encoding, buffering=0)
 
     def switch_to(self, filename, report):
         """Write to ``filename`` from now on; what was logged before goes to the old file.
@@ -1006,7 +1009,10 @@ class teeLogger:
                 # formatted before the stream is looked up: a record whose __str__ logs the
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
-                self.stream.write(line)  # one write per record (issue 35046)
+                written = self.stream.write(line)  # one write per record (issue 35046)
+                while written < len(line):  # an unbuffered write can be short (a full disk)
+                    line = line[written:]
+                    written = self.stream.write(line)
                 self.flush()
             except RecursionError:  # See issue 36272
                 raise
@@ -1117,6 +1123,9 @@ class teeLogger:
         handler.setFormatter(logging.Formatter(
             '%(asctime)s [%(levelname)-8s] [%(callerFileLocation)s] %(message)s',
         ))
+        # every record checks the day: teeLogger's own calls and the stdlib logger's alike
+        # (``programName`` or a child of it); filters run before handle() takes the lock
+        handler.addFilter(self._switch_day)
         self._add_handler(handler)
         self._link_latest_log()
         if not self.suppressPrintout:
@@ -1144,6 +1153,12 @@ class teeLogger:
             stale = base + suffix
             if stale != latest and os.path.islink(stale):
                 _remove_quietly(stale)
+
+    def _switch_day(self, record):
+        """The log file handler's filter: switch to the new day's file once midnight passed."""
+        if time.time() >= self._next_rollover:
+            self._rollover()
+        return True
 
     def _rollover(self):
         """Switch to a new day's log folder and file once local midnight has passed.
