@@ -1155,9 +1155,13 @@ class teeLogger:
                 _remove_quietly(stale)
 
     def _switch_day(self, record):
-        """The log file handler's filter: switch to the new day's file once midnight passed."""
+        """The log file handler's filter: switch to the new day's file once midnight passed,
+        and give a record from the stdlib logger the caller field the log line shows."""
         if time.time() >= self._next_rollover:
             self._rollover()
+        if not hasattr(record, 'callerFileLocation'):  # 6.47 dropped such a record with a logging error
+            record.callerFileLocation = abbreviate_filename(record.filename, record.lineno,
+                                                            target_length=self.fileDescriptorLength)
         return True
 
     def _rollover(self):

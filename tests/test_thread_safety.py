@@ -1293,3 +1293,13 @@ def test_a_record_through_the_stdlib_logger_switches_to_the_new_days_file(tmp_pa
     assert "after-midnight" not in read_log_text(first)
     text = read_log_text(second)
     assert text.count("after-midnight") == 1 and text.count("Continued from") == 1, text
+
+
+def test_a_record_through_the_stdlib_logger_is_written_with_its_caller(tmp_path):
+    # 6.47's format needed teeLogger's own caller field: a stdlib record without it was dropped
+    # with a logging error
+    tl = make_tee_logger(tmp_path)
+    logging.getLogger(tl.name + ".worker").warning("from-the-stdlib-logger")
+    close_tee_logger(tl)
+    (line,) = [l for l in read_log_text(tl.logFileName).splitlines() if "from-the-stdlib-logger" in l]
+    assert "[test_thread_safety" in line or "[TestTS" in line, line
