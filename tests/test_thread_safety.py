@@ -1388,7 +1388,7 @@ def test_a_record_through_the_stdlib_logger_switches_to_the_new_days_file(tmp_pa
 @pytest.mark.parametrize("how", ["teeLogger", "stdlib"])
 def test_the_continued_from_line_names_this_module_as_its_caller(tmp_path, monkeypatch, how):
     # the line is the module's own, whichever record made the switch: 6.47 gave it the caller of
-    # the teeLogger call that switched, and a stdlib record's switch gave it logging's own file
+    # the teeLogger call that switched
     import re
 
     tl = make_tee_logger(tmp_path)

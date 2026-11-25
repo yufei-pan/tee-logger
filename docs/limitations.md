@@ -117,7 +117,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   signal that lands while the main thread is inside a write of the log file: the handler's record is not written,
   and a logging traceback (`RuntimeError: reentrant call inside <_io.BufferedWriter>`) goes to stderr. A binary
   plain log, the default, is written unbuffered since 6.48 and does not lose it (0 lost in the stress that lost 21
-  to 22 records on 6.47); compressed logs never did.
+  to 22 records on 6.47); compressed logs do not lose it either.
 - Why: a text log is a `TextIOWrapper` over a buffered writer, which cannot be opened unbuffered; 6.48 fixed the
   default, binary, path first.
 - Plan (6.49): open a text-mode plain log unbuffered too and encode each line in `emit()` (the log's encoding,
