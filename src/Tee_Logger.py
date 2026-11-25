@@ -1015,7 +1015,8 @@ class teeLogger:
                     # an unbuffered write can be short (a full disk): cut the partial line, so
                     # the next record does not start in the middle of it
                     os.ftruncate(self.stream.fileno(), self.stream.tell() - written)
-                    raise OSError(f'wrote {written} of {len(line)} bytes')
+                    # after the cut the kernel reports no ENOSPC, so the message says the cause
+                    raise OSError(f'wrote {written} of {len(line)} bytes (the disk may be full)')
                 self.flush()
             except RecursionError:  # See issue 36272
                 raise

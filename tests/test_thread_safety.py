@@ -1296,6 +1296,7 @@ def test_a_plain_log_cuts_back_a_short_write(tmp_path):
     tl.info("after space was freed")
     close_tee_logger(tl)
     assert len(errors) == 1 and "wrote 5 of" in str(errors[0][1]), errors
+    assert "the disk may be full" in str(errors[0][1]), errors  # the kernel reports no ENOSPC after the cut
     assert _record_messages(read_log_text(tl.logFileName)) == ["before the disk filled up", "after space was freed"]
 
 
@@ -1323,6 +1324,7 @@ sys.stdout.write(open(tl.logFileName, encoding="utf-8").read())
 def test_a_real_short_write_leaves_whole_lines(tmp_path):
     # the kernel's own short write, on a regular file: a size limit stops a write partway. Run
     # apart, as the limit applies to the whole process.
+    import re
     import subprocess
 
     tests = Path(__file__).resolve().parent
@@ -1332,7 +1334,10 @@ def test_a_real_short_write_leaves_whole_lines(tmp_path):
         encoding="utf-8")
     proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode()
-    assert proc.stderr.decode().count("wrote 40 of") == 2, proc.stderr.decode()  # one logging error per record
+    # one logging error per record, each saying what the cause may be (the kernel reports no ENOSPC
+    # after the cut); a traceback quotes the source line of the raise too, so match the error's own line
+    errors = re.findall(r"^OSError: wrote 40 of \d+ bytes \(the disk may be full\)$", proc.stderr.decode(), re.M)
+    assert len(errors) == 2, proc.stderr.decode()
     assert _record_messages(proc.stdout.decode()) == ["before", "after"], proc.stdout.decode()
 
 
