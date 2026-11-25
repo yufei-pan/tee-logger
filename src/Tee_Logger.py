@@ -1200,7 +1200,9 @@ class teeLogger:
                 self._diagnose(f'Failed to roll over to a new day log ({e}), still writing {self.logFileName}')
                 return
         self._link_latest_log()
-        self.logger.info(f'Continued from {previous[2]}')  # the filter gives it this module as its caller
+        # this module is its caller, as for any record of ours: the field comes with the record, not from
+        # the log file handler's filter, which a handler attached to the logger before ours runs ahead of
+        self.log_with_caller_info('info', f'Continued from {previous[2]}', callerStackDepth=2)
         self._start_background_cleanup()
 
     def _plan_cleanup(self):

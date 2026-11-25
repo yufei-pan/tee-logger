@@ -16,7 +16,7 @@ import pytest
 
 import Tee_Logger
 from Tee_Logger import printWithColor
-from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text, salvage_log_text
+from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text, salvage_log_text, unique_name
 
 
 class InterruptingStream:
@@ -1378,6 +1378,30 @@ def test_the_continued_from_line_names_this_module_as_its_caller(tmp_path, monke
     close_tee_logger(tl)
     (line,) = [l for l in read_log_text(second).splitlines() if "Continued from" in l]
     assert re.search(r"\[Tee_Logger:\d+ *\] Continued from", line), line
+
+
+def test_the_continued_from_line_carries_its_caller_for_a_handler_attached_before_ours(tmp_path, monkeypatch):
+    # the log file handler's filter fills the caller field of a stdlib record, and a handler added to
+    # the logger before ours runs ahead of it: the line brings the field itself, as every record of ours does
+    import re
+
+    name = unique_name()
+    early = logging.StreamHandler(io.StringIO())
+    early.setFormatter(logging.Formatter("[%(callerFileLocation)s] %(message)s"))
+    errors = _record_errors(early)
+    logging.getLogger(name).addHandler(early)
+    try:
+        tl = make_tee_logger(tmp_path, program_name=name)
+        later = time.time() + 2 * 86400
+        monkeypatch.setattr(time, "time", lambda: later)
+        tl.info("after-midnight")
+        monkeypatch.undo()
+        close_tee_logger(tl)
+    finally:
+        logging.getLogger(name).removeHandler(early)
+    assert not errors, errors
+    (line,) = [l for l in early.stream.getvalue().splitlines() if "Continued from" in l]
+    assert re.fullmatch(r"\[Tee_Logger:\d+ *\] Continued from .*", line), line
 
 
 def test_a_record_through_the_stdlib_logger_is_written_with_its_caller(tmp_path):
