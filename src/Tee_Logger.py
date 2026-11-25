@@ -1081,6 +1081,7 @@ class teeLogger:
                 handler.setFormatter(logging.Formatter(
                     '%(asctime)s [%(levelname)s] [%(callerFileLocation)s] %(message)s',
                 ))
+                handler.addFilter(self._switch_day)  # no day to switch here; it fills the caller field
                 self._add_handler(handler)
         self.info(f'>>>>>>>>>>>>>>>>>>>Starting {programName} at {self.currentDateTime}<<<<<<<<<<<<<<<<<')
         self._start_background_cleanup()

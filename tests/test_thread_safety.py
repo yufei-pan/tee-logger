@@ -1362,3 +1362,22 @@ def test_a_record_through_the_stdlib_logger_is_written_with_its_caller(tmp_path)
     close_tee_logger(tl)
     (line,) = [l for l in read_log_text(tl.logFileName).splitlines() if "from-the-stdlib-logger" in l]
     assert "[test_thread_safety" in line or "[TestTS" in line, line
+
+
+def test_a_stdlib_record_is_written_with_its_caller_on_the_stderr_fallback(tmp_path, monkeypatch, capsys):
+    # no log file at all, so the records go to stderr: a stdlib record without teeLogger's caller
+    # field was still dropped there (the format needs the field)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(blocker / "tmp"))
+    tl = make_tee_logger(tmp_path, systemLogFileDir=str(blocker / "logs"))
+    monkeypatch.undo()
+    (handler,) = tl.logger.handlers
+    assert not isinstance(handler, logging.FileHandler)
+    capsys.readouterr()
+    logging.getLogger(tl.name + ".worker").warning("from-the-stdlib-logger")
+    err = capsys.readouterr().err
+    close_tee_logger(tl)
+    assert "Logging error" not in err, err
+    (line,) = [l for l in err.splitlines() if "from-the-stdlib-logger" in l]
+    assert "[test_thread_safety" in line or "[TestTS" in line, line
