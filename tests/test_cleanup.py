@@ -394,3 +394,19 @@ def test_compress_folder_keeps_the_logs_when_a_directory_open_fails_for_real(tmp
     claim = logs / f"2019-01-01.compressing-{os.getpid()}"
     assert (claim / "2019-01-01" / "sample_2019-01-01.log").read_text() == "precious\n"
     assert "Failed to compress folder" in capsys.readouterr().err
+
+
+def test_cleanup_leaves_a_folder_named_with_other_digits(tmp_path):
+    # a day-folder's date is ASCII digits only: 6.47 skipped "２０２０-０６-０１" with an error, and
+    # read with int() it would be dated 2020-06-01 and deleted
+    name = "other_digits"
+    logs_dir = tmp_path / f"{name}_log"
+    tl = make_tee_logger(tmp_path, programName=name, deleteLogAfterYears=1)
+    old = _seed_day(logs_dir, "2020-06-01")
+    others = [logs_dir / "２０２０-０６-０１", logs_dir / "٢٠٢٠-٠٦-٠١"]
+    for other in others:
+        shutil.copytree(str(old), str(other))  # copy2 keeps the backdated times
+    tl.cleanup_old_logs()
+    assert not old.exists()
+    assert all(other.is_dir() for other in others)
+    close_tee_logger(tl)

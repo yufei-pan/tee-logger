@@ -359,8 +359,9 @@ def getCallerInfo(i=-1):
 # A log folder or archive is "in progress" for this long before another process may take it over
 _STALE_SECONDS = 24 * 3600
 # Entries cleanup manages under {programName}_log/: day-folders, their archives, and the
-# claims compress_folder leaves while it works (see compress_folder)
-_LOG_DIR_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(\.tar\.xz|\.compressing-\d+|\.deleting-\d+)?$')
+# claims compress_folder leaves while it works (see compress_folder). ASCII digits only: \d would
+# match any Unicode digit, int() reads those too, and a folder named so would be dated and deleted
+_LOG_DIR_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(\.tar\.xz|\.compressing-\d+|\.deleting-\d+)?$', re.ASCII)
 
 def _log_dir_date_key(dirName):
     """Extract ``YYYY-MM-DD`` key from a log directory name.
