@@ -1,6 +1,7 @@
 import bz2
 import gzip
 import lzma
+import threading
 import uuid
 from pathlib import Path
 
@@ -11,8 +12,19 @@ def unique_name(prefix: str = "tl") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
-def make_tee_logger(tmp_path, program_name=None, **kwargs):
-    """Build a teeLogger rooted at tmp_path with safe defaults for tests."""
+def wait_for_cleanup(timeout=10):
+    """Wait for the log cleanup threads running now: every start and every midnight begins one."""
+    for thread in threading.enumerate():
+        if thread.name == "teeLogger-cleanup":
+            thread.join(timeout)
+
+
+def make_tee_logger(tmp_path, program_name=None, wait_cleanup=True, **kwargs):
+    """Build a teeLogger rooted at tmp_path with safe defaults for tests.
+
+    It returns once the cleanup the start began has finished, as a test that then adds day
+    folders must not race it (``wait_cleanup=False`` leaves it running).
+    """
     kwargs.setdefault("suppressPrintout", True)
     kwargs.setdefault("disable_colors", True)
     kwargs.setdefault("compressLogAfterMonths", 0)
@@ -20,10 +32,14 @@ def make_tee_logger(tmp_path, program_name=None, **kwargs):
     name = program_name or unique_name()
     kwargs.setdefault("programName", name)
     kwargs.setdefault("systemLogFileDir", str(tmp_path))
-    return teeLogger(**kwargs)
+    tl = teeLogger(**kwargs)
+    if wait_cleanup:
+        wait_for_cleanup()
+    return tl
 
 
 def close_tee_logger(tl):
+    wait_for_cleanup()  # one a midnight began, so it does not outlive the test
     if getattr(tl, "logger", None) is None:
         return
     for handler in list(tl.logger.handlers):

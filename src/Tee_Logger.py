@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.48'
+version = '6.49'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -1210,7 +1210,8 @@ class teeLogger:
     def _plan_cleanup(self):
         """Decide which entries under ``logsDir`` to compress or delete.
 
-        Returns ``(path, action)`` pairs; calling ``action()`` does the work.
+        Returns ``(path, action)`` pairs; calling ``action()`` does the work. Its lines name this
+        module as their caller (``callerStackDepth=3``: this frame), as the cleanup thread runs it.
         """
         if self.noLog or not os.path.isdir(self.logsDir):
             return []
@@ -1235,7 +1236,7 @@ class teeLogger:
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
                 continue
             if not os.access(currentPath, os.W_OK):
-                self.info(f'Skipping {currentPath} as it is not writable')
+                self.info(f'Skipping {currentPath} as it is not writable', callerStackDepth=3)
                 continue
             if kind.startswith('.deleting-'):
                 tasks.append((currentPath, functools.partial(_remove_path, currentPath)))
@@ -1249,9 +1250,9 @@ class teeLogger:
             else:
                 continue
             if kind != '.tar.xz' and _recently_written(currentPath, now):
-                self.info(f'Skipping {currentPath} as a file in it was modified within the last day')
+                self.info(f'Skipping {currentPath} as a file in it was modified within the last day', callerStackDepth=3)
                 continue
-            self.teelog(message, 'info')
+            self.teelog(message, 'info', callerStackDepth=3)
             tasks.append((currentPath, action))
         return tasks
 
@@ -1265,15 +1266,24 @@ class teeLogger:
                 self.log_with_caller_info('error', message, callerStackDepth=2)
 
     def _start_background_cleanup(self):
-        """Plan log maintenance now and run it in a background thread."""
+        """Start log maintenance, the folder scan included, in a background thread.
+
+        Only the start runs in the caller: at midnight that is the record that crossed it, which
+        can be a signal handler's, inside whatever its thread was doing (a stdout write, a lock).
+        """
+        try:
+            # Not a daemon: interpreter exit waits for an archive in progress to finish.
+            threading.Thread(target=self._background_cleanup, name='teeLogger-cleanup').start()
+        except Exception as e:  # out of threads: the next start or midnight tries again
+            self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')
+
+    def _background_cleanup(self):
         try:
             tasks = self._plan_cleanup()
         except Exception as e:
             self._diagnose(f'Failed to scan {self.logsDir} for old logs: {e}')
             return
-        if tasks:
-            # Not a daemon: interpreter exit waits for an archive in progress to finish.
-            threading.Thread(target=self._run_cleanup_tasks, args=(tasks,), name='teeLogger-cleanup').start()
+        self._run_cleanup_tasks(tasks)
 
     def cleanup_old_logs(self):
         """Compress or delete day-folders under ``logsDir`` based on age settings (blocking)."""
