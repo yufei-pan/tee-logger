@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.50'
+version = '6.51'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -604,8 +604,8 @@ def _log_encoding(encoding):
 
     ``None`` and ``'locale'`` mean what they mean to a text file: its default, and the locale's
     encoding. The mark is what the encoding writes for no text (``utf-16``, ``utf-32``,
-    ``utf-8-sig``). An unknown name raises here, so a handler fails when it is made, before it opens
-    its file.
+    ``utf-8-sig``). An unknown name raises here: teeLogger's constructor asks first and takes utf-8
+    for it, and a handler made on its own fails when it is made, before it opens its file.
     """
     if encoding in (None, 'locale'):
         import locale
@@ -1002,7 +1002,8 @@ class teeLogger:
         encoding: Text encoding for log files (default ``utf-8``); ``'locale'`` is the
             locale's. A byte order mark (``utf-16``, ``utf-32``, ``utf-8-sig``) goes at the
             start of a new file, not before each record. An unknown name is reported at the
-            start, and records go to stderr.
+            start, and the log is written in utf-8. ``tl.encoding`` is the encoding the log
+            is written in.
         in_place_compression: Write compressed logs directly (``zstd``/``zst``,
             ``xz``/``lzma``, ``gzip``, ``bz2``), or ``True`` for the first of
             those available in this Python build. A backend whose module is
@@ -1090,9 +1091,14 @@ class teeLogger:
         self.deleteLogAfterYears = deleteLogAfterYears
         self.suppressPrintout = suppressPrintout
         self.fileDescriptorLength = fileDescriptorLength
-        if not encoding:
+        # checked here, before any directory is tried: 6.50 checked it as the log file's handler was made,
+        # took a name it refused for a directory that cannot be written, and logged to stderr only
+        try:
+            encoding = _log_encoding(encoding or 'utf-8')[0]
+        except Exception:  # unknown (LookupError), no text encoding ('rot13'), not a str (TypeError)
+            self._diagnose(f'Unknown encoding {encoding!r}, using utf-8 instead', 'warning')
             encoding = 'utf-8'
-        self.encoding = encoding
+        self.encoding = encoding  # the encoding the log is written in: 'locale' is the locale's name
         self.in_place_compression = _resolve_compression(in_place_compression, disable_colors=self.disable_colors)
         # only a compressed log file uses it, so it is not checked elsewhere
         if self.in_place_compression and not self.noLog and systemLogFileDir not in _NULL_DIRS:
