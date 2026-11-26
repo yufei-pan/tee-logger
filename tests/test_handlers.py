@@ -308,7 +308,7 @@ def test_a_midnight_switch_during_a_compressed_flush_leaves_the_new_file_its_mar
 
 
 class _SwitchAfterACall:
-    """A handler's stream, in whose first call but write() a midnight switch runs once the call has returned.
+    """A handler's stream, in whose first call a midnight switch runs once the call has returned.
 
     That is where a signal handler that logs the first record after midnight can interrupt the main thread
     (Python 3.12 and later run one after a call; earlier ones nearly anywhere). The switch closes the old
@@ -320,7 +320,7 @@ class _SwitchAfterACall:
 
     def __getattr__(self, name):
         attr = getattr(self.real, name)
-        if name == "write" or not callable(attr) or self.switch is None:
+        if not callable(attr) or self.switch is None:
             return attr
 
         def call(*args):
@@ -334,10 +334,11 @@ class _SwitchAfterACall:
 
 @pytest.mark.parametrize("kind", LOG_KINDS)
 def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, kind):
-    # a record that has looked at the file's size (to decide on the mark) when the switch comes goes to the file
-    # the handler writes to now, as 6.49's binary log did (it called nothing before the write); the new file
-    # can lack its mark then. 6.50's first build held the old stream (and a descriptor read from it) across
-    # that look, and the write, or the look itself, failed on the closed one: a logging error, the record lost.
+    # a record that has called something on the stream (to decide on the mark) when the switch comes goes
+    # to the file the handler writes to now; that file can lack its mark then. 6.49's binary log kept the
+    # record (it called nothing before the write), its text mode lost it, and 6.50's first build held the
+    # old stream, and a descriptor read from it, across that call: the write or the look failed on the
+    # closed one, with a logging error.
     import Tee_Logger
 
     marked = "utf-16"
@@ -358,14 +359,15 @@ def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, 
     emit("first")
     handler.stream = _SwitchAfterACall(handler.stream, lambda: handler.switch_to(str(new), errors.append))
     emit("second")
+    switched = handler.baseFilename
     handler.close()
     mark = "".encode(marked)
-    assert errors == [], errors
+    assert errors == [] and switched == str(new), (errors, switched)
     texts = []
     for path in (old, new):
         data = read_log_bytes(path)
         texts.append((mark + data.replace(mark, b"")).decode(marked).splitlines())  # the mark, or none: the text is the point
-    assert texts == [["first"], ["second"]], texts
+    assert texts[0][:1] == ["first"] and sorted(texts[0] + texts[1]) == ["first", "second"], texts
 
 
 @pytest.mark.parametrize("kind", LOG_KINDS)
