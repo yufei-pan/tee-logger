@@ -181,6 +181,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 - With `binary_mode=False`, a signal handler that logs to a plain (uncompressed) log no longer loses its record, with a `reentrant call` traceback, when the signal lands while the main thread writes the log: a text-mode log is written unbuffered too, each line encoded as the text layer did (line ends, strict errors, one byte order mark for `utf-16` or `utf-8-sig`). On a full disk it now drops each record it cannot write and cuts back a partial line, as a binary plain log does since 6.48; 6.48 kept the first 4 to 128 KiB of them in its buffer. An unknown `encoding` now reports `unknown encoding: ...` (6.48: `[Errno 9] Bad file descriptor`). Nothing to change.
 - A signal handler that logs the first record after midnight while the main thread writes to stdout no longer stops that day's log cleanup with `Failed to scan ... reentrant call` on stderr: at midnight the cleanup thread now scans the log folder too, so the record only starts it. The cleanup's lines (`Compressing log dir ...`) name `Tee_Logger` as their caller, and at midnight can come after the record that crossed it. Nothing to change.
+- The cleanup thread is never a daemon, so a program whose daemon thread began a cleanup (its first record after midnight, or a `teeLogger` it made) now waits at exit for the archive in progress, as for any other thread's. With `binary_mode=False`, `encoding='locale'` now also works on Python 3.6 to 3.9. Nothing to change.
 
 ## Upgrading to 6.48 from 6.47
 
