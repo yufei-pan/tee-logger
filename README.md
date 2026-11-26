@@ -81,7 +81,7 @@ tl = teeLogger(noLog=True)
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
 | `noLog` | `False` | Disable file logging |
 | `fileDescriptorLength` | `15` | Width of `file:line` in log records |
-| `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one). An unknown name is reported at the start, and records go to stderr |
+| `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and records go to stderr |
 | `collapse_single_day_logs` | auto | One file per day when compressing in-place |
 
 Per-call override: `tl.info('msg', callerStackDepth=3)`.

@@ -311,7 +311,7 @@ class _SwitchAfterACall:
     """A handler's stream, in whose first call a midnight switch runs once the call has returned.
 
     That is where a signal handler that logs the first record after midnight can interrupt the main thread
-    (Python 3.12 and later run one after a call; earlier ones nearly anywhere). The switch closes the old
+    (from Python 3.11 only after a call; earlier ones at more places). The switch closes the old
     stream, so whatever the interrupted write took from it before, a descriptor or the stream itself, is closed.
     """
 
