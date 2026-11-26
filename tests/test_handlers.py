@@ -176,7 +176,8 @@ def test_a_text_mode_log_writes_the_platforms_line_ends(tmp_path, monkeypatch, b
 def test_a_text_mode_log_drops_a_record_its_encoding_cannot_hold(tmp_path):
     # strict, as a text file: the record is dropped with a logging error (a binary log escapes the
     # character instead), and the next one is written
-    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="ascii")
+    # a name of its own: the random one can hold "caf" in its hex digits, in the start line
+    tl = make_tee_logger(tmp_path, programName="drop_unencodable", binary_mode=False, encoding="ascii")
     (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
     errors = []
     handler.handleError = lambda record: errors.append(__import__("sys").exc_info()[1])
