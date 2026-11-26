@@ -251,6 +251,23 @@ def test_two_plain_logs_opening_a_new_file_write_one_mark(tmp_path, mode):
     assert data.decode("utf-16").splitlines() == ["from the first", "from the second"], data
 
 
+@pytest.mark.parametrize("kind", LOG_KINDS[2:])
+def test_two_compressed_logs_opening_a_new_file_write_one_mark(tmp_path, kind):
+    # the mark is decided by the file's size at each write, not at the open: a second writer of the new
+    # file adds none once the first has written, and a first member cut back on a full disk is marked again
+    import Tee_Logger
+
+    backend = _log_kind(kind)["in_place_compression"]
+    path = tmp_path / ("shared.log" + Tee_Logger._COMPRESSION_BACKENDS[backend][1])
+    first, second = (Tee_Logger._CompressedFileHandler(str(path), backend, encoding="utf-16") for _ in range(2))
+    for handler, msg in ((first, "from the first"), (second, "from the second")):
+        handler.emit(logging.makeLogRecord({"msg": msg, "levelno": logging.WARNING}))  # a WARNING is written at once
+        handler.close()
+    data = read_log_bytes(path)
+    assert data.count("".encode("utf-16")) == 1 and data.startswith("".encode("utf-16")), data
+    assert data.decode("utf-16").splitlines() == ["from the first", "from the second"], data
+
+
 @pytest.mark.parametrize("kind", LOG_KINDS)
 def test_an_unknown_encoding_is_reported_at_the_start(tmp_path, monkeypatch, capsys, kind):
     # every handler checks the name before it opens its file; records then go to stderr. 6.49's binary and
@@ -279,7 +296,12 @@ def test_a_log_takes_the_encoding_named_locale(tmp_path, monkeypatch, capsys, ki
     # logs failed each record
     import locale
 
-    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    # Python 3.11 and later ask locale.getencoding(), which Python's UTF-8 mode leaves alone; older ones
+    # have only getpreferredencoding(), which says utf-8 in that mode (as a text file does there)
+    monkeypatch.setattr(locale, "getpreferredencoding",
+                        lambda do_setlocale=True: "utf-8" if hasattr(locale, "getencoding") else "latin-1")
+    if hasattr(locale, "getencoding"):
+        monkeypatch.setattr(locale, "getencoding", lambda: "latin-1")
     tl = make_tee_logger(tmp_path, encoding="locale", **_log_kind(kind))
     monkeypatch.undo()
     tl.info("caf\u00e9 in the locale's encoding")
@@ -297,6 +319,8 @@ def test_a_bin_file_handler_of_ones_own_defaults_to_the_locales_encoding(tmp_pat
     import locale
 
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    if hasattr(locale, "getencoding"):  # not asked: with no encoding a text file is utf-8 in Python's UTF-8 mode
+        monkeypatch.setattr(locale, "getencoding", lambda: "utf-8")
     monkeypatch.setattr(os, "linesep", "\r\n")
     path = tmp_path / "mine.log"
     handler = teeLogger.BinFileHandler(str(path), mode)

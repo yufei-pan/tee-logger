@@ -602,13 +602,17 @@ def _private_fallback_dir(disable_colors=...):
 def _log_encoding(encoding):
     """Return the encoding a log file is written in, and its byte order mark (``b''`` for most).
 
-    ``None`` and ``'locale'`` name the locale's encoding, as for a text file. The mark is what the
-    encoding writes for no text (``utf-16``, ``utf-32``, ``utf-8-sig``). An unknown name raises here,
-    so a handler fails when it is made, before it opens its file.
+    ``None`` and ``'locale'`` mean what they mean to a text file: its default, and the locale's
+    encoding. The mark is what the encoding writes for no text (``utf-16``, ``utf-32``,
+    ``utf-8-sig``). An unknown name raises here, so a handler fails when it is made, before it opens
+    its file.
     """
     if encoding in (None, 'locale'):
         import locale
-        encoding = locale.getpreferredencoding(False)  # a text file's default, which "locale" names (3.10+)
+        # from Python 3.11 the two differ in UTF-8 mode (the default from 3.15): a text file's default
+        # is utf-8 there, and "locale" is still the locale's own
+        named = getattr(locale, 'getencoding', None) if encoding else None
+        encoding = named() if named else locale.getpreferredencoding(False)
     return encoding, ''.encode(encoding)
 
 def _format_for_stream(handler, record):
@@ -1027,8 +1031,8 @@ class teeLogger:
         """Write log records to a plain file with optional binary mode.
 
         Each record is one unbuffered write of its encoded line. Text mode (``mode`` without
-        ``b``) encodes it as a text file would (see ``_format_for_stream``). No encoding, or
-        ``'locale'``, means the locale's, in either mode.
+        ``b``) encodes it as a text file would (see ``_format_for_stream``). No encoding means a text
+        file's default, and ``'locale'`` the locale's, in either mode.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
             # an unknown encoding fails here, before the file is opened, as a text file's open did
