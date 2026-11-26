@@ -824,7 +824,7 @@ class _CompressedFileHandler(_LogFileHandler):
                     return
                 data = b''.join(batch)
                 if self._mark and os.fstat(self.stream.fileno()).st_size == 0:
-                    # every reader joins the members into one text, so the mark goes in a new file's first
+                    # readers join the members into one text: the mark goes in a new file's first member only
                     data = self._mark + data
                 data = self._compress(data)
                 write = self.stream.write
@@ -1027,8 +1027,8 @@ class teeLogger:
         """Write log records to a plain file with optional binary mode.
 
         Each record is one unbuffered write of its encoded line. Text mode (``mode`` without
-        ``b``) encodes it as a text file would (see ``_format_for_stream``). With no encoding,
-        or ``'locale'``, it is the locale's.
+        ``b``) encodes it as a text file would (see ``_format_for_stream``). No encoding, or
+        ``'locale'``, means the locale's, in either mode.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
             # an unknown encoding fails here, before the file is opened, as a text file's open did
@@ -1045,7 +1045,7 @@ class teeLogger:
                 line = _format_for_stream(self, record)
                 stream = self.stream  # a signal handler's midnight switch may replace it during the write
                 if self._mark and os.fstat(stream.fileno()).st_size == 0:
-                    line = self._mark + line  # an empty file starts with the byte order mark, as a text file does
+                    line = self._mark + line  # an empty file starts with the mark, as a text file did
                 written = stream.write(line)  # one write per record (issue 35046)
                 if written < len(line):
                     # an unbuffered write can be short (a full disk): cut the partial line, so
