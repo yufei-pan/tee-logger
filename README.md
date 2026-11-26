@@ -81,7 +81,7 @@ tl = teeLogger(noLog=True)
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
 | `noLog` | `False` | Disable file logging |
 | `fileDescriptorLength` | `15` | Width of `file:line` in log records |
-| `encoding` | `'utf-8'` | Log file encoding |
+| `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) is written once, at the start of a new file. An unknown name is reported at the start, and records go to stderr |
 | `collapse_single_day_logs` | auto | One file per day when compressing in-place |
 
 Per-call override: `tl.info('msg', callerStackDepth=3)`.
@@ -176,6 +176,11 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.50 from 6.49
+
+- In a binary (the default) or compressed log, an `encoding` with a byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) writes it once, at the start of a new file (in a compressed log, in its first member), as a text-mode log does; 6.49 put it before every record, so a log read back as text had an invisible U+FEFF at the start of each line after the first. Lines written before keep theirs. Nothing to change.
+- In binary and compressed logs too, `encoding='locale'` is the locale's encoding, and an unknown `encoding` is reported at the start (`unknown encoding: ...`) and records go to stderr; 6.49 opened an empty log and failed each record with a logging error. A `teeLogger.BinFileHandler` of one's own in binary mode (`'ab'`) with no encoding writes in the locale's, as in text mode; 6.49 failed each record. Nothing to change.
 
 ## Upgrading to 6.49 from 6.48
 
