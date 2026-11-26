@@ -110,3 +110,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 3.6 support ends, and the pid check can go.
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
+
+### In binary and compressed logs, an encoding with a byte order mark, an unknown encoding, and `'locale'`
+- Kind: deferred (6.50)
+- What the operator sees: with `binary_mode=True` (the default) or a compressed log, an `encoding` that writes a
+  byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) puts the mark before every record, so a log read back as
+  text has an invisible U+FEFF at the start of each line after the first (`grep '^2026'` finds one line). An
+  `encoding` that is unknown, or `'locale'` (a name only a text file knows), opens an empty log and fails each
+  record with `LookupError` and a logging error. A plain log with `binary_mode=False` has none of this: one
+  mark at a new file's start, `'locale'` the locale's encoding, an unknown name reported at the start. Binary
+  and compressed logs behaved this way in 6.47 and 6.48 too.
+- Why: the line is encoded one record at a time, and the checks that text mode got in 6.49 were not made for
+  the other modes.
+- Plan (6.50): in binary mode strip the mark from each line and write it while the file is empty, as text mode
+  does since 6.49; a compressed log gets its own answer (the mark in the first member only); the constructor
+  checks the encoding and resolves `'locale'` once for all three handlers.
+- Revisit when: 6.50.
+- Noted: 2026-11-25, the 6.49 final review (L1, L3); a deferral, not asked.

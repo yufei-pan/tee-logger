@@ -451,14 +451,18 @@ def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stdout_write
     try:
         print("a line of the program's own, longer than the buffer")
     finally:
+        sent = not armed
+        del armed[:]  # a print held back in a buffer sends no signal once the handler is gone
         signal.signal(signal.SIGUSR1, old)
     wait_for_cleanup()
     monkeypatch.undo()
     close_tee_logger(tl)
-    assert not armed, "the signal was not sent"
-    assert "Failed" not in errors.getvalue(), errors.getvalue()
+    assert sent, "the signal was not sent"
+    assert "Failed" not in errors.getvalue() and "Logging error" not in errors.getvalue(), errors.getvalue()
     assert (logs_dir / f"{day}.tar.xz").exists() and not (logs_dir / day).exists()
     assert f"Compressing log dir {day}".encode() in b"".join(printed)
+    text = Path(tl.logFileName).read_text(encoding="utf-8")  # the new day's file holds both records
+    assert "after-midnight" in text and f"Compressing log dir {day}" in text, text
 
 
 def test_the_cleanups_lines_name_this_module_as_their_caller(tmp_path):
@@ -517,3 +521,26 @@ def test_a_start_with_nothing_to_clean_starts_no_thread(tmp_path, monkeypatch):
     monkeypatch.undo()
     close_tee_logger(tl)
     assert "teeLogger-cleanup" not in started, started
+
+
+def test_the_cleanup_thread_is_no_daemon_when_a_daemon_thread_starts_it(tmp_path, monkeypatch):
+    # a thread takes "daemon" from the thread that starts it: when a daemon thread logged the first
+    # record after midnight, the exit did not wait for the cleanup and cut an archive off
+    daemons = []
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "teeLogger-cleanup":
+            daemons.append(self.daemon)
+        return real_start(self)
+
+    tl = make_tee_logger(tmp_path)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    worker = threading.Thread(target=tl.info, args=("after midnight",), daemon=True)
+    worker.start()
+    worker.join()
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert daemons == [False], daemons

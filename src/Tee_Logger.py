@@ -1008,9 +1008,9 @@ class teeLogger:
         encoding when none is given.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
-            if encoding is None and 'b' not in mode:
+            if 'b' not in mode and encoding in (None, 'locale'):
                 import locale
-                encoding = locale.getpreferredencoding(False)  # what a text file opened without one uses
+                encoding = locale.getpreferredencoding(False)  # a text file's default, which "locale" names (3.10+)
             # what the encoding writes for no text is its byte order mark (utf-16, utf-8-sig): a text log
             # has it once, at the start of a new file; an unknown encoding fails here, as a text file's open did
             self._mark = b'' if 'b' in mode else ''.encode(encoding)
@@ -1244,9 +1244,9 @@ class teeLogger:
             try:
                 if kind.startswith(('.compressing-', '.deleting-')) and now - os.path.getmtime(currentPath) < _STALE_SECONDS:
                     continue  # another process is working on it right now
-                # not strptime, which takes a module lock to check the locale and find the format's regex: a
-                # signal handler that logs the first record after midnight runs this scan inside a strptime
-                # call of the thread it interrupted, and would wait for that lock forever
+                # int(), not strptime: until 6.48 the record that crossed midnight ran this scan, and a signal
+                # handler's did so inside a strptime call of the thread it interrupted, waiting forever for
+                # strptime's module lock; the scan still takes no lock it does not need
                 age = now - datetime.datetime(*map(int, day.split('-'))).timestamp()
             except (OSError, ValueError) as e:  # ValueError: not a real date, e.g. 2020-13-45
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
@@ -1298,8 +1298,8 @@ class teeLogger:
         handler's, run inside whatever its thread was doing (a stdout write, a lock).
         """
         try:
-            # Not a daemon: interpreter exit waits for an archive in progress to finish.
-            threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup').start()
+            # Not a daemon, whatever thread starts it: interpreter exit waits for an archive in progress to finish.
+            threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup', daemon=False).start()
         except Exception as e:  # out of threads: the next start or midnight tries again
             self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')
 

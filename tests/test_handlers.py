@@ -192,7 +192,7 @@ def test_a_text_mode_log_has_one_byte_order_mark_at_its_start(tmp_path, encoding
 
 def test_two_text_mode_logs_opening_a_new_file_write_one_mark(tmp_path):
     # the mark goes in only while the file is empty, so a second writer that opened it at the same
-    # time adds none (6.48's text layer decided at the open, and both wrote one)
+    # time adds none once the first has written (6.48's text layer decided at the open, and both wrote one)
     path = tmp_path / "shared.log"
     first, second = (teeLogger.BinFileHandler(str(path), "a", "utf-16") for _ in range(2))
     for handler, msg in ((first, "from the first"), (second, "from the second")):
@@ -230,17 +230,35 @@ def test_a_text_mode_log_with_an_unknown_encoding_says_so(tmp_path, capsys):
     assert not any(isinstance(h, logging.FileHandler) for h in handlers), handlers  # no log file, as with 6.48
 
 
-def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_log_in_the_locales_encoding(tmp_path):
-    # teeLogger.BinFileHandler(path) is a text-mode log, as a text file opened without an encoding
+def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_log_in_the_locales_encoding(tmp_path, monkeypatch):
+    # teeLogger.BinFileHandler(path) is a text-mode log, as a text file opened without an encoding: the
+    # locale's encoding (not utf-8) and the platform's line ends (not a binary log's "\n")
     import locale
 
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    monkeypatch.setattr(os, "linesep", "\r\n")
     path = tmp_path / "mine.log"
     handler = teeLogger.BinFileHandler(str(path))
     logger = logging.getLogger("bin_file_handler_defaults")
     logger.addHandler(handler)
     try:
-        logger.warning("one line")
+        logger.warning("caf\u00e9")
     finally:
         logger.removeHandler(handler)
         handler.close()
-    assert path.read_bytes() == ("one line" + os.linesep).encode(locale.getpreferredencoding(False))
+    monkeypatch.undo()
+    assert path.read_bytes() == b"caf\xe9\r\n"
+
+
+def test_a_text_mode_log_takes_the_encoding_named_locale(tmp_path, capsys):
+    # "locale" is what a text file takes as the name of the locale's encoding (Python 3.10 and later),
+    # and 6.48's text layer took it; str.encode() knows no such codec
+    import locale
+
+    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="locale")
+    tl.info("in the locale's encoding")
+    handlers = list(tl.logger.handlers)
+    close_tee_logger(tl)
+    assert "unknown encoding" not in capsys.readouterr().err
+    assert any(isinstance(h, logging.FileHandler) for h in handlers), handlers
+    assert "in the locale's encoding" in Path(tl.logFileName).read_text(encoding=locale.getpreferredencoding(False))

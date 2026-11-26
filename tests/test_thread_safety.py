@@ -1318,8 +1318,8 @@ def _record_messages(text):
 @pytest.mark.parametrize("binary_mode", [True, False])
 def test_a_plain_log_cuts_back_a_short_write(tmp_path, binary_mode):
     # unbuffered, a write can take fewer bytes than it is given (a full disk): the partial line
-    # is cut back, so the next record does not start in the middle of it (6.48 first wrote the
-    # rest, which a full disk refuses, and the next record was glued to the half line)
+    # is cut back, so the next record does not start in the middle of it (written on, the rest is
+    # refused by a full disk, and the next record is glued to the half line)
     tl = make_tee_logger(tmp_path, binary_mode=binary_mode)
     (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
     errors = _record_errors(handler)
@@ -1389,7 +1389,8 @@ sys.stdout.write(open(tl.logFileName, encoding="utf-8").read())
 def test_a_real_short_write_leaves_whole_lines(tmp_path, binary_mode):
     # the kernel's own short write, on a regular file: a size limit stops a write partway. Run
     # apart, as the limit applies to the whole process. 6.48 still wrote a text-mode log through a
-    # buffered writer, which left the partial line and glued the next record to it.
+    # buffered writer, which kept both records and wrote them once the limit lifted (`[Errno 27] File too
+    # large` at each flush).
     import re
     import subprocess
 
