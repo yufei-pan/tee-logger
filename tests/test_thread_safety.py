@@ -1275,10 +1275,11 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
     try:
         tl.info("main-thread")
     finally:
+        del armed[:]  # a write held back in a buffer sends no signal once the handler is gone
         signal.signal(signal.SIGUSR1, old)
     close_tee_logger(tl)
     text = read_log_text(path)
-    assert sent
+    assert sent, "the record was not written inside the log call"
     assert not errors.getvalue(), errors.getvalue()
     for msg in ("main-thread", "from-signal-handler"):
         assert text.count(msg) == 1, text
