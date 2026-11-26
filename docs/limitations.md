@@ -113,8 +113,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### An unknown `encoding` means no log file
 - Kind: deferred (6.51)
-- What the operator sees: `teeLogger(encoding='utf8-sig')` (Python's name is `utf-8-sig`) prints
-  `unknown encoding: utf8-sig`, `Failed to create log file! Trying a private directory under the system temp
+- What the operator sees: `teeLogger(encoding='utf-8-bom')` (Python's name is `utf-8-sig`) prints
+  `unknown encoding: utf-8-bom`, `Failed to create log file! Trying a private directory under the system temp
   dir`, the same error again and `Failed to create a fallback log file, logging to stderr`; records go to
   stderr only, and an empty day folder is left in the log directory and in the fallback one. Every kind of log
   since 6.50; a text-mode log before it.
