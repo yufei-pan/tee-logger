@@ -76,6 +76,20 @@ def read_log_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def read_log_bytes(path: Path) -> bytes:
+    """A log's bytes, decompressed as its readers take them: every member, joined."""
+    path = Path(path)
+    for suffix, module in ((".gz", gzip), (".bz2", bz2), (".xz", lzma)):
+        if path.name.endswith(suffix):
+            with module.open(path, "rb") as fh:
+                return fh.read()
+    if path.name.endswith(".zst"):
+        from compression import zstd
+        with zstd.open(path, "rb") as fh:
+            return fh.read()
+    return path.read_bytes()
+
+
 def _new_decompressor(name: str):
     if name.endswith(".gz"):
         import zlib
