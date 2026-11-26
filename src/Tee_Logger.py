@@ -724,7 +724,7 @@ def _resolve_compression(requested, disable_colors=...):
     return None
 
 def _compressor(backend, level):
-    """Return ``compress()`` of ``backend`` at ``level`` (None: the backend's default).
+    """Return ``compress()`` of ``backend`` at ``level`` (None: teeLogger's default for it).
 
     A level the backend refuses raises ValueError here, not at every flush: teeLogger's constructor
     asks first and takes the default level for it, and a handler made on its own fails when it is made.
@@ -735,7 +735,7 @@ def _compressor(backend, level):
     try:
         compress(b'')
     except Exception as e:
-        raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+        raise ValueError(f'{backend} refuses compression_level {level!r} ({str(e) or type(e).__name__})') from None
     return compress
 
 # Longest single wait of the background flusher. Event.wait() raises OverflowError for a
@@ -1021,8 +1021,9 @@ class teeLogger:
         collapse_single_day_logs: One log file per day. Defaults to ``True`` when
             ``in_place_compression`` is set.
         compression_level: Backend-specific level/preset (optional). Note that
-            ``xz`` presets 7-9 use several hundred MB of RAM per logger. A level the
-            backend refuses is reported at the start, and its default level is used.
+            ``xz`` presets 7-9 use several hundred MB of RAM per logger. A numeric string
+            such as ``'5'`` is taken as the number. A level the backend refuses is
+            reported at the start, and the default level is used.
         binary_mode: Write uncompressed log files with ``\\n`` line ends, escaping a
             character the encoding lacks (default ``True``); ``False`` writes them as a
             text file does: the platform's line ends, and a record the encoding cannot
@@ -1049,7 +1050,7 @@ class teeLogger:
         file's default, and ``'locale'`` the locale's, in either mode.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
-            # an unknown encoding fails here, before the file is opened, as a text file's open did
+            # an unknown encoding fails here, before the file is opened (a text file's open made the file first)
             encoding, self._mark = _log_encoding(encoding)
             super().__init__(filename, mode, encoding=None if 'b' in mode else encoding, delay=delay)
             self.encoding = encoding
@@ -1120,12 +1121,6 @@ class teeLogger:
         self.version = version
         self._binary_mode = binary_mode
         self._compression_level = None if compression_level is ... else compression_level
-        if self.in_place_compression and self._compression_level is not None:
-            try:  # checked here, before any directory is tried, as the encoding is
-                _compressor(self.in_place_compression, self._compression_level)
-            except ValueError as e:
-                self._diagnose(f'{e}, using its default level instead', 'warning')
-                self._compression_level = None
         self._suffix = _COMPRESSION_BACKENDS[self.in_place_compression][1] if self.in_place_compression else ''
         # no rollover until a log file is open
         self._next_rollover = float('inf')
@@ -1142,6 +1137,17 @@ class teeLogger:
             self.logFileName = '/dev/null'
             self._add_handler(logging.NullHandler())
             return
+        if self.in_place_compression and self._compression_level is not None:
+            if isinstance(self._compression_level, str):
+                try:  # '5' from a config file or the environment, as flush_interval takes '30'
+                    self._compression_level = int(self._compression_level)
+                except ValueError:
+                    pass  # no number: the backend refuses it below
+            try:  # only a compressed log file uses it; checked once, before any directory is tried
+                _compressor(self.in_place_compression, self._compression_level)
+            except ValueError as e:
+                self._compression_level = None
+                self._diagnose(f'{e}, using {_COMPRESSION_BACKENDS[self.in_place_compression][2]} (the default) instead', 'warning')
         if not self._try_file_logging(os.path.abspath(systemLogFileDir)):
             self._diagnose('Failed to create log file! Trying a private directory under the system temp dir')
             fallbackDir = _private_fallback_dir(self.disable_colors)

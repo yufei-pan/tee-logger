@@ -49,6 +49,7 @@ def test_compression_roundtrip(tmp_path, backend, binary_mode, collapse):
         assert TIME_IN_NAME.search(path.name) is not None
 
 
+# "high" is a string that is no number: refused, as a number the backend refuses is ("5" is taken as 5, below)
 REFUSED_LEVELS = [("gzip", 10), ("bz2", 0), ("xz", 99), ("zstd", 99), ("gzip", "high")]
 
 
@@ -75,14 +76,68 @@ def test_a_level_the_backend_refuses_is_reported_once_and_its_default_level_used
     after = capsys.readouterr().err
     (line,) = start.splitlines()
     assert line.startswith(f"[WARNING] {backend} refuses compression_level {level!r} ("), start
-    assert line.endswith("), using its default level instead"), start
-    assert "still logged" not in after and "Logging error" not in after, after
     _module, _suffix, default_level, level_arg = Tee_Logger._COMPRESSION_BACKENDS[backend]
+    assert line.endswith(f"), using {default_level} (the default) instead"), start
+    assert "still logged" not in after and "Logging error" not in after, after
     assert handler._compress.keywords == {level_arg: default_level}
     assert "still logged" in read_log_text(tl.logFileName)
     days = [p for p in (tmp_path / (tl.name + "_log")).iterdir() if p.is_dir()]
     assert len(days) == 1 and Path(tl.logFileName).parent == days[0], (days, tl.logFileName)
     assert list(shared.iterdir()) == []  # the private fallback directory was never tried
+
+
+@pytest.mark.parametrize("backend", ["gzip", "bz2", "xz", "zstd"])
+def test_a_numeric_string_level_is_taken_as_the_number(tmp_path, capsys, backend):
+    # a level from a config file or the environment, as flush_interval takes '30'
+    _skip_if_unavailable(backend)
+    import logging
+
+    import Tee_Logger
+
+    tl = make_tee_logger(tmp_path, in_place_compression=backend, compression_level="5")
+    start = capsys.readouterr().err
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    tl.info("still logged")
+    close_tee_logger(tl)
+    assert start == "", start
+    assert handler._compress.keywords == {Tee_Logger._COMPRESSION_BACKENDS[backend][3]: 5}
+    assert "still logged" in read_log_text(tl.logFileName)
+
+
+@pytest.mark.parametrize("kwargs", [{"noLog": True}, {"systemLogFileDir": "/dev/null"}], ids=["noLog", "null directory"])
+def test_a_level_is_not_checked_when_no_log_file_is_written(tmp_path, monkeypatch, capsys, kwargs):
+    # only a compressed log file uses it, so no check is made, and no warning given, when none is written
+    import Tee_Logger
+
+    calls = []
+    monkeypatch.setattr(Tee_Logger, "_compressor", lambda *args: calls.append(args))
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", compression_level=10, **kwargs)
+    close_tee_logger(tl)
+    assert calls == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_refusal_with_no_text_names_its_type(tmp_path, monkeypatch, capsys):
+    # a MemoryError has none: xz preset 9 under a memory limit. The default level is the route that works.
+    import gzip
+    import logging
+
+    real = gzip.compress
+
+    def compress(data, compresslevel=9):
+        if compresslevel != 1:
+            raise MemoryError()
+        return real(data, compresslevel=compresslevel)
+
+    monkeypatch.setattr(gzip, "compress", compress)
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", compression_level=9)
+    start = capsys.readouterr().err
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    tl.info("still logged")
+    close_tee_logger(tl)
+    assert start.splitlines() == ["[WARNING] gzip refuses compression_level 9 (MemoryError), using 1 (the default) instead"], start
+    assert handler._compress.keywords == {"compresslevel": 1}
+    assert "still logged" in read_log_text(tl.logFileName)
 
 
 @pytest.mark.parametrize("backend, level", REFUSED_LEVELS)

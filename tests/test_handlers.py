@@ -403,10 +403,24 @@ def test_an_unknown_encoding_is_reported_once_and_the_log_is_written_in_utf8(tmp
     assert list(shared.iterdir()) == []  # the private fallback directory was never tried
 
 
+@pytest.mark.parametrize("name", ["undefined", "rot13", 123])
+def test_a_name_that_is_no_text_encoding_is_taken_as_an_unknown_one(tmp_path, capsys, name):
+    # not only a LookupError: "undefined" raises UnicodeError and a name that is no str TypeError, and neither
+    # may leave the constructor (6.50 logged to stderr for them)
+    tl = make_tee_logger(tmp_path, encoding=name)
+    start = capsys.readouterr().err
+    tl.info("caf\u00e9 still logged")
+    close_tee_logger(tl)
+    assert start.splitlines() == [f"[WARNING] Unknown encoding {name!r}, using utf-8 instead"], start
+    assert tl.encoding == "utf-8"
+    assert "caf\u00e9 still logged".encode("utf-8") in read_log_bytes(tl.logFileName)
+
+
 @pytest.mark.parametrize("kind", ["binary", "text"] + LOG_KINDS[2:])
 def test_a_handler_made_on_its_own_fails_on_an_unknown_encoding_before_it_opens_its_file(tmp_path, kind):
-    # as a text file's open does; a teeLogger checks the name before it makes one, so only a handler that a
-    # program makes itself (teeLogger.BinFileHandler) meets this
+    # with the error a text file's open raises, and no empty file left behind as that open leaves; a teeLogger
+    # checks the name before it makes one, so only a handler that a program makes itself
+    # (teeLogger.BinFileHandler) meets this
     import Tee_Logger
 
     path = tmp_path / "mine.log"
