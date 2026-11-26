@@ -111,17 +111,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
 
-### An unknown `encoding` means no log file
-- Kind: deferred (6.51)
-- What the operator sees: `teeLogger(encoding='utf-8-bom')` (Python's name is `utf-8-sig`) prints
-  `unknown encoding: utf-8-bom`, `Failed to create log file! Trying a private directory under the system temp
-  dir`, the same error again and `Failed to create a fallback log file, logging to stderr`; records go to
-  stderr only, and an empty day folder is left in the log directory and in the fallback one. Every kind of log
-  since 6.50; a text-mode log before it.
-- Why: the name is checked where the log file's handler is made, and a handler that cannot be made is taken
-  for a directory that cannot be written.
-- Plan (6.51): check the name once in the constructor, before any directory is tried; report an unknown one
-  once and write utf-8, as an invalid `in_place_compression` takes the default chain. `tl.encoding` then holds
-  the name in use (today `'locale'` when that was given).
-- Revisit when: 6.51.
-- Noted: 2026-11-25, the 6.50 final review; a deferral, not asked.
+### A compression level the backend refuses means no log file
+- Kind: deferred (6.52)
+- What the operator sees: `teeLogger(in_place_compression=True, compression_level=10)` on a Python without
+  zstd (the chain then picks xz, whose presets are 0 to 9) prints `xz refuses compression_level 10 (Invalid or
+  unsupported options)`, `Failed to create log file! Trying a private directory under the system temp dir`, the
+  same error again and `Failed to create a fallback log file, logging to stderr`; records go to stderr only, and
+  an empty day folder is left in the log directory and in the fallback one. The same for any level out of a
+  backend's range (gzip and xz take 0 to 9, bz2 1 to 9, zstd up to 22), so a level that works on Python 3.14
+  (zstd) can leave no log file on 3.13 (xz).
+- Why: the level is checked where the log file's handler is made, and a handler that cannot be made is taken
+  for a directory that cannot be written. 6.51 ended the same fault for an unknown `encoding`.
+- Plan (6.52): check the level once in the constructor, with the backend's own compress, before any directory
+  is tried; report a refused one once and use the backend's default level, as 6.51 does for an unknown
+  `encoding`.
+- Revisit when: 6.52.
+- Noted: 2026-11-25, the 6.51 build; a deferral, not asked.
