@@ -365,7 +365,7 @@ def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, 
     assert errors == [] and switched == str(new), (errors, switched)
     texts = []
     for path in (old, new):
-        data = read_log_bytes(path)
+        data = read_log_bytes(path) if path.stat().st_size else b""  # (an empty bz2, xz or zstd file is not readable)
         texts.append((mark + data.replace(mark, b"")).decode(marked).splitlines())  # the mark, or none: the text is the point
     assert texts[0][:1] == ["first"] and sorted(texts[0] + texts[1]) == ["first", "second"], texts
 
