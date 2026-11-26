@@ -723,6 +723,21 @@ def _resolve_compression(requested, disable_colors=...):
             'warning', disable_colors)
     return None
 
+def _compressor(backend, level):
+    """Return ``compress()`` of ``backend`` at ``level`` (None: the backend's default).
+
+    A level the backend refuses raises ValueError here, not at every flush: teeLogger's constructor
+    asks first and takes the default level for it, and a handler made on its own fails when it is made.
+    """
+    module, _suffix, default_level, level_arg = _COMPRESSION_BACKENDS[backend]
+    compress = functools.partial(importlib.import_module(module).compress,
+                                 **{level_arg: default_level if level is None else level})
+    try:
+        compress(b'')
+    except Exception as e:
+        raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+    return compress
+
 # Longest single wait of the background flusher. Event.wait() raises OverflowError for a
 # timeout of threading.TIMEOUT_MAX or more, so a long interval is waited in slices of this
 # length; it is far below TIMEOUT_MAX on every platform.
@@ -749,13 +764,7 @@ class _CompressedFileHandler(_LogFileHandler):
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
         encoding, self._mark = _log_encoding(encoding)  # an unknown encoding fails here, before the open
-        module, _suffix, default_level, level_arg = _COMPRESSION_BACKENDS[backend]
-        self._compress = functools.partial(importlib.import_module(module).compress,
-                                           **{level_arg: default_level if level is None else level})
-        try:
-            self._compress(b'')  # a level the backend refuses fails here, not at every flush
-        except Exception as e:
-            raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+        self._compress = _compressor(backend, level)  # a level the backend refuses fails here
         # the mark as a member of its own, made once: flush() writes it ahead of a new file's first batch
         self._mark_member = self._compress(self._mark) if self._mark else b''
         self.flush_interval = flush_interval
@@ -1012,7 +1021,8 @@ class teeLogger:
         collapse_single_day_logs: One log file per day. Defaults to ``True`` when
             ``in_place_compression`` is set.
         compression_level: Backend-specific level/preset (optional). Note that
-            ``xz`` presets 7-9 use several hundred MB of RAM per logger.
+            ``xz`` presets 7-9 use several hundred MB of RAM per logger. A level the
+            backend refuses is reported at the start, and its default level is used.
         binary_mode: Write uncompressed log files with ``\\n`` line ends, escaping a
             character the encoding lacks (default ``True``); ``False`` writes them as a
             text file does: the platform's line ends, and a record the encoding cannot
@@ -1110,6 +1120,12 @@ class teeLogger:
         self.version = version
         self._binary_mode = binary_mode
         self._compression_level = None if compression_level is ... else compression_level
+        if self.in_place_compression and self._compression_level is not None:
+            try:  # checked here, before any directory is tried, as the encoding is
+                _compressor(self.in_place_compression, self._compression_level)
+            except ValueError as e:
+                self._diagnose(f'{e}, using its default level instead', 'warning')
+                self._compression_level = None
         self._suffix = _COMPRESSION_BACKENDS[self.in_place_compression][1] if self.in_place_compression else ''
         # no rollover until a log file is open
         self._next_rollover = float('inf')
