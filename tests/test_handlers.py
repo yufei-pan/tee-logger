@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -216,19 +217,19 @@ def test_a_log_has_one_byte_order_mark_at_the_start_of_each_file(tmp_path, monke
         tl.warning(msg + " again")  # a compressed log writes a member here
         return tl
 
-    first = run("first run")
-    close_tee_logger(first)
-    second = run("second run")  # appends to the same day's file
+    first = run("first run")  # starts the day's file, so it writes the mark; then it crosses midnight
     real_time = time.time
     later = real_time() + 2 * 86400
     monkeypatch.setattr(time, "time", lambda: later)
-    second.info("next day")
+    first.info("next day")
     monkeypatch.setattr(time, "time", real_time)
+    close_tee_logger(first)
+    second = run("second run")  # appends to the first day's file
     close_tee_logger(second)
     assert second.logFileName != first.logFileName
     mark = "".encode(encoding)
     texts = []
-    for path in (first.logFileName, second.logFileName):
+    for path in (second.logFileName, first.logFileName):  # the first day's file, then the next day's
         data = read_log_bytes(path)
         assert data.startswith(mark) and data.count(mark) == 1, data
         text = data.decode(encoding)
@@ -266,6 +267,105 @@ def test_two_compressed_logs_opening_a_new_file_write_one_mark(tmp_path, kind):
     data = read_log_bytes(path)
     assert data.count("".encode("utf-16")) == 1 and data.startswith("".encode("utf-16")), data
     assert data.decode("utf-16").splitlines() == ["from the first", "from the second"], data
+
+
+@pytest.mark.parametrize("kind", LOG_KINDS[2:])
+def test_a_midnight_switch_during_a_compressed_flush_leaves_the_new_file_its_mark(tmp_path, kind):
+    # A signal handler that logs the first record after midnight switches the handler while the main thread
+    # compresses a batch, so the batch goes to the new day's file: the mark is decided on that file, after
+    # the compress (6.50's first build decided it on the old file before: the new file had none, where
+    # 6.49's had one in each member).
+    import Tee_Logger
+
+    backend = _log_kind(kind)["in_place_compression"]
+    suffix = Tee_Logger._COMPRESSION_BACKENDS[backend][1]
+    old, new = tmp_path / ("old.log" + suffix), tmp_path / ("new.log" + suffix)
+    handler = Tee_Logger._CompressedFileHandler(str(old), backend, flush_interval=float("inf"), encoding="utf-16")
+    reports = []
+
+    def emit(msg, levelno):
+        handler.emit(logging.makeLogRecord({"msg": msg, "levelno": levelno}))
+
+    emit("first", logging.WARNING)  # written at once: the old file's first member, with its mark
+    emit("second", logging.INFO)  # waits in the batch
+    compress, switched = handler._compress, []
+
+    def compress_and_switch(data):
+        if not switched:
+            switched.append(True)
+            handler.switch_to(str(new), reports.append)
+        return compress(data)
+
+    handler._compress = compress_and_switch
+    emit("third", logging.WARNING)  # writes second and third
+    handler.close()
+    mark = "".encode("utf-16")
+    assert switched == [True] and reports == [], reports
+    for path, lines in ((old, ["first"]), (new, ["second", "third"])):
+        data = read_log_bytes(path)
+        assert data.startswith(mark) and data.count(mark) == 1, (path.name, data)
+        assert data.decode("utf-16").splitlines() == lines, (path.name, data)
+
+
+class _SwitchAfterACall:
+    """A handler's stream, in whose first call but write() a midnight switch runs once the call has returned.
+
+    That is where a signal handler that logs the first record after midnight can interrupt the main thread
+    (Python 3.12 and later run one after a call; earlier ones nearly anywhere). The switch closes the old
+    stream, so whatever the interrupted write took from it before, a descriptor or the stream itself, is closed.
+    """
+
+    def __init__(self, real, switch):
+        self.real, self.switch = real, switch
+
+    def __getattr__(self, name):
+        attr = getattr(self.real, name)
+        if name == "write" or not callable(attr) or self.switch is None:
+            return attr
+
+        def call(*args):
+            result = attr(*args)
+            switch, self.switch = self.switch, None
+            switch()
+            return result
+
+        return call
+
+
+@pytest.mark.parametrize("kind", LOG_KINDS)
+def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, kind):
+    # a record that has looked at the file's size (to decide on the mark) when the switch comes goes to the file
+    # the handler writes to now, as 6.49's binary log did (it called nothing before the write); the new file
+    # can lack its mark then. 6.50's first build held the old stream (and a descriptor read from it) across
+    # that look, and the write, or the look itself, failed on the closed one: a logging error, the record lost.
+    import Tee_Logger
+
+    marked = "utf-16"
+    old, new = tmp_path / "old.log", tmp_path / "new.log"
+    if kind in ("binary", "text"):
+        handler = teeLogger.BinFileHandler(str(old), "ab" if kind == "binary" else "a", marked)
+    else:
+        backend = _log_kind(kind)["in_place_compression"]
+        suffix = Tee_Logger._COMPRESSION_BACKENDS[backend][1]
+        old, new = tmp_path / ("old.log" + suffix), tmp_path / ("new.log" + suffix)
+        handler = Tee_Logger._CompressedFileHandler(str(old), backend, encoding=marked)
+    errors = []
+    handler.handleError = lambda record: errors.append(sys.exc_info()[1])
+
+    def emit(msg):
+        handler.emit(logging.makeLogRecord({"msg": msg, "levelno": logging.WARNING}))  # a compressed log writes it at once
+
+    emit("first")
+    handler.stream = _SwitchAfterACall(handler.stream, lambda: handler.switch_to(str(new), errors.append))
+    emit("second")
+    handler.close()
+    mark = "".encode(marked)
+    assert errors == [], errors
+    texts = []
+    for path in (old, new):
+        data = read_log_bytes(path)
+        texts.append((mark + data.replace(mark, b"")).decode(marked).splitlines())  # the mark, or none: the text is the point
+    assert texts == [["first"], ["second"]], texts
 
 
 @pytest.mark.parametrize("kind", LOG_KINDS)
@@ -312,10 +412,10 @@ def test_a_log_takes_the_encoding_named_locale(tmp_path, monkeypatch, capsys, ki
 
 
 @pytest.mark.parametrize("mode, line_end", [("a", b"\r\n"), ("ab", b"\n")])
-def test_a_bin_file_handler_of_ones_own_defaults_to_the_locales_encoding(tmp_path, monkeypatch, mode, line_end):
-    # teeLogger.BinFileHandler(path) is a text-mode log, as a text file opened without an encoding: the
-    # locale's encoding (not utf-8) and the platform's line ends (not a binary log's "\n"). In binary mode
-    # no encoding is the locale's too (6.49 failed each record: str.encode() takes no None).
+def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_files_encoding(tmp_path, monkeypatch, mode, line_end):
+    # teeLogger.BinFileHandler(path) is a text-mode log, as a text file opened without an encoding: that
+    # file's default encoding (not always utf-8) and the platform's line ends (not a binary log's "\n"). In
+    # binary mode no encoding is the same default (6.49 failed each record: str.encode() takes no None).
     import locale
 
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")

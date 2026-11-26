@@ -756,6 +756,8 @@ class _CompressedFileHandler(_LogFileHandler):
             self._compress(b'')  # a level the backend refuses fails here, not at every flush
         except Exception as e:
             raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+        # the mark as a member of its own, made once: flush() writes it ahead of a new file's first batch
+        self._mark_member = self._compress(self._mark) if self._mark else b''
         self.flush_interval = flush_interval
         # never replaced, only appended to and drained: see flush()
         self._batch = collections.deque()
@@ -826,11 +828,12 @@ class _CompressedFileHandler(_LogFileHandler):
                 self._last_flush = time.monotonic()
                 if not batch:
                     return
-                data = b''.join(batch)
-                if self._mark and os.fstat(self.stream.fileno()).st_size == 0:
+                # compressed first, then the file looked at: a midnight switch during the compress (a signal
+                # handler's record) leaves the batch for the new file, and the mark is decided on that one
+                data = self._compress(b''.join(batch))
+                if self._mark and self.stream.seek(0, 2) == 0:  # (to the end: the size, in one call; see emit)
                     # readers join the members into one text: the mark goes in a new file's first member only
-                    data = self._mark + data
-                data = self._compress(data)
+                    data = self._mark_member + data
                 write = self.stream.write
                 # From here to the write, no instruction can run a signal handler (no Python
                 # checks for one at a load or store of a local): once this is set, the write
@@ -1047,9 +1050,13 @@ class teeLogger:
                 # formatted before the stream is looked up: a record whose __str__ logs the
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
-                stream = self.stream  # a signal handler's midnight switch may replace it during the write
-                if self._mark and os.fstat(stream.fileno()).st_size == 0:
+                # A signal handler's midnight switch can run after any call and closes the old stream, so
+                # the stream is looked up where it is used, with no call between a look and its use: one
+                # seek to the end (the file's size, as the file is appended to) in place of fileno() and
+                # fstat(), which left a descriptor that the switch could close in between, and the record lost
+                if self._mark and self.stream.seek(0, 2) == 0:
                     line = self._mark + line  # an empty file starts with the mark, as a text file did
+                stream = self.stream  # the record goes to the file the handler writes to now
                 written = stream.write(line)  # one write per record (issue 35046)
                 if written < len(line):
                     # an unbuffered write can be short (a full disk): cut the partial line, so
