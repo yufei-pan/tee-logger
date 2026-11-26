@@ -14,8 +14,8 @@ State at 2026-11-23: v6.46 is the latest release (the merge of feat/646, 64e7e1f
 - **Records that reach the handler through the stdlib logger (`programName` or a child logger) do not switch day until a teeLogger method runs** (6.46 the same). Plan: a filter on the file handler (`Handler.handle` runs filters before it takes the lock), or a README line if the build finds recursion or a slowdown; the entry's heading says "never switch", which the body corrects: fix it with the build. State: built on feat/648 with the row above (a filter on the log file handler, which also writes a stdlib record that lacks the caller field, dropped in 6.47); final review running with it. From: the same review, a deferral, not asked.
 
 ### tee-logger 6.49 (no written plan: the docs/limitations.md entries of kind "deferred (6.49)", each with its plan)
-- **A text-mode plain log can still lose a signal handler's record** (deferred (6.49), written in 6.48's build). State: not started. From: the 6.48 build (2026-11-24), a deferral, not asked.
-- **The cleanup thread does the midnight folder scan** (deferred (6.49): a signal handler's midnight switch scans the folder inside the code it interrupted; the step back of 6.48's second re-review, four findings in that part). State: not started. From: 6.48's re-review (2026-11-25), a deferral, not asked.
+- **A text-mode plain log can still lose a signal handler's record** (deferred (6.49), written in 6.48's build). State: building (b649t, 2026-11-25, on feat/649 from feat/648 2b74aa8; built on 6.48's route (i), in commits of its own, reworked if the full-disk answer is (iv)). From: the 6.48 build (2026-11-24), a deferral, not asked.
+- **The cleanup thread does the midnight folder scan** (deferred (6.49): a signal handler's midnight switch scans the folder inside the code it interrupted; the step back of 6.48's second re-review, four findings in that part). State: building (b649t, 2026-11-25, on feat/649 with the row above). From: 6.48's re-review (2026-11-25), a deferral, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
