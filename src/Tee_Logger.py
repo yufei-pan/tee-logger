@@ -550,8 +550,8 @@ def compress_folder(folderPath, disable_colors=...):
         _report(f'Failed to compress folder {day} due to {e}', 'error', disable_colors)
         return False
 
-def _open_append_nofollow(path, mode='ab', encoding=None, buffering=-1):
-    """Open ``path`` for appending, refusing to follow a symlink or open a non-regular file.
+def _open_append_nofollow(path):
+    """Open ``path`` for appending, unbuffered and binary, refusing to follow a symlink or open a non-regular file.
 
     Log paths are predictable, so in a directory other users can write to, a
     planted symlink would otherwise redirect our writes into any file we can write.
@@ -563,9 +563,7 @@ def _open_append_nofollow(path, mode='ab', encoding=None, buffering=-1):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path} is not a regular file')
-        if 'b' in mode:
-            return os.fdopen(fd, 'ab', buffering)
-        return os.fdopen(fd, 'a', encoding=encoding)
+        return os.fdopen(fd, 'ab', 0)
     except BaseException:
         os.close(fd)
         raise
@@ -602,27 +600,33 @@ def _private_fallback_dir(disable_colors=...):
     return None
 
 def _format_for_stream(handler, record):
-    """Format ``record`` as one line for ``handler.stream`` (bytes in binary mode)."""
+    """Format ``record`` as one line of bytes for ``handler.stream``.
+
+    A binary log ends it with ``\\n`` and escapes a character its encoding lacks. A text-mode plain log
+    (``binary_mode=False``) is encoded as a text file writes it: every ``\\n`` as ``os.linesep``, strict
+    errors, and no byte order mark (``BinFileHandler.emit`` writes that once, at a new file's start).
+    """
     line = handler.format(record) + '\n'
     if 'b' in handler.mode:
         return line.encode(handler.encoding, errors='namereplace')
-    return line
+    return line.replace('\n', os.linesep).encode(handler.encoding)[len(handler._mark):]
 
 class _LogFileHandler(logging.FileHandler):
     """A teeLogger log file: opened without following symlinks, and switched at midnight."""
 
     def _open(self):
-        # a binary log unbuffered (a text one keeps its buffered writer): a signal handler that
-        # logs while this thread is inside a write met BufferedWriter's "reentrant call" and
-        # lost its record; a raw write has no such check, and emit() cuts back a short one
-        return _open_append_nofollow(self.baseFilename, self.mode, self.encoding, buffering=0)
+        # unbuffered, in text mode too (each line is encoded in emit()): a signal handler that logs
+        # while this thread is inside a write met BufferedWriter's "reentrant call" and lost its
+        # record; a raw write has no such check, a short one is seen (and cut back by emit()), and a
+        # compressed member goes out in one write()
+        return _open_append_nofollow(self.baseFilename)
 
     def switch_to(self, filename, report):
         """Write to ``filename`` from now on; what was logged before goes to the old file.
 
         It holds the handler lock, which every record takes, so each record lands
-        in one file or the other. A failed flush (the buffered writes of a text-mode plain
-        log) or a failed close goes to ``report``.
+        in one file or the other. A failed flush (a compressed log's batch) or a failed
+        close goes to ``report``.
         """
         self.acquire()
         try:
@@ -744,10 +748,6 @@ class _CompressedFileHandler(_LogFileHandler):
         self.encoding = encoding
         self._pid = os.getpid()
         _COMPRESSED_HANDLERS.add(self)
-
-    def _open(self):
-        # unbuffered, so a member goes out in one write() and a short one is seen
-        return _open_append_nofollow(self.baseFilename, buffering=0)
 
     def _forked(self):
         """Start over in a forked child: what the parent buffered is the parent's to write,
@@ -982,8 +982,10 @@ class teeLogger:
             ``in_place_compression`` is set.
         compression_level: Backend-specific level/preset (optional). Note that
             ``xz`` presets 7-9 use several hundred MB of RAM per logger.
-        binary_mode: Open uncompressed log files in binary append mode (default
-            ``True``); compressed ones are always binary.
+        binary_mode: Write uncompressed log files with ``\\n`` line ends, escaping a
+            character the encoding lacks (default ``True``); ``False`` writes them as a
+            text file does: the platform's line ends, and a record the encoding cannot
+            hold is dropped with a logging error. Compressed logs are always binary.
         flush_interval: Seconds between writes of compressed logs (default
             ``30``); ``0`` writes every record, which compresses far worse, and
             ``float('inf')`` (or NaN) writes only on WARNING and above, once 1 MiB
@@ -999,8 +1001,19 @@ class teeLogger:
     """
 
     class BinFileHandler(_LogFileHandler):
-        """Write log records to a plain file with optional binary mode."""
+        """Write log records to a plain file with optional binary mode.
+
+        Each record is one unbuffered write of its encoded line. Text mode (``mode`` without
+        ``b``) encodes it as a text file would (see ``_format_for_stream``), in the locale's
+        encoding when none is given.
+        """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
+            if encoding is None and 'b' not in mode:
+                import locale
+                encoding = locale.getpreferredencoding(False)  # what a text file opened without one uses
+            # what the encoding writes for no text is its byte order mark (utf-16, utf-8-sig): a text log
+            # has it once, at the start of a new file; an unknown encoding fails here, as a text file's open did
+            self._mark = b'' if 'b' in mode else ''.encode(encoding)
             super().__init__(filename, mode, encoding=None if 'b' in mode else encoding, delay=delay)
             self.encoding = encoding
 
@@ -1012,6 +1025,8 @@ class teeLogger:
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
                 stream = self.stream  # a signal handler's midnight switch may replace it during the write
+                if self._mark and os.fstat(stream.fileno()).st_size == 0:
+                    line = self._mark + line  # an empty file starts with the mark, as a text file did
                 written = stream.write(line)  # one write per record (issue 35046)
                 if written < len(line):
                     # an unbuffered write can be short (a full disk): cut the partial line, so
@@ -1019,7 +1034,6 @@ class teeLogger:
                     os.ftruncate(stream.fileno(), stream.tell() - written)
                     # after the cut the kernel reports no ENOSPC, so the message says the cause
                     raise OSError(f'wrote {written} of {len(line)} bytes (the disk may be full)')
-                self.flush()
             except RecursionError:  # See issue 36272
                 raise
             except Exception:
