@@ -110,19 +110,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 3.6 support ends, and the pid check can go.
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
-
-### A signal handler that logs to a text-mode plain log can lose its record while the main thread writes
-- Kind: deferred (6.49)
-- What the operator sees: with `binary_mode=False`, a plain (uncompressed) log, a signal handler that logs, and a
-  signal that lands while the main thread is inside a write of the log file: the handler's record is not written,
-  and a logging traceback (`RuntimeError: reentrant call inside <_io.BufferedWriter>`) goes to stderr. A binary
-  plain log, the default, is written unbuffered since 6.48 and does not lose it (0 lost in the stress that lost 21
-  to 22 records on 6.47); compressed logs do not lose it either.
-- Why: a text log is a `TextIOWrapper` over a buffered writer, which cannot be opened unbuffered; 6.48 fixed the
-  default, binary, path first.
-- Plan (6.49): open a text-mode plain log unbuffered too and encode each line in `emit()` (the log's encoding,
-  strict errors as now, `\n` turned into `os.linesep` as the text layer does), so both modes take the one write
-  path (the cut of a short write included, 6.48); check `\r\n` on Windows and the strict-encoding error a text
-  log gives now.
-- Revisit when: 6.49.
-- Noted: 2026-11-24, the 6.48 build; a deferral, not asked.

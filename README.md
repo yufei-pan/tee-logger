@@ -57,7 +57,6 @@ Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record.
-- With `binary_mode=False`, a signal handler that logs to a plain (uncompressed) log can lose its record when the signal lands while the main thread writes the log. Planned for 6.49.
 
 Disable file logging:
 
@@ -77,7 +76,7 @@ tl = teeLogger(noLog=True)
 | `in_place_compression` | `None` | `zstd`/`zst`, `xz`/`lzma`, `gzip`, `bz2`, or `True` (first available, in that order) |
 | `compression_level` | backend default | gzip/bz2 `compresslevel`, xz `preset`, zstd `level` (xz presets 7–9 need hundreds of MB of RAM) |
 | `flush_interval` | `30` | Max seconds before compressed records reach disk; `0` = every record, `float('inf')` = only on WARNING+, per 1 MiB of records, and at close |
-| `binary_mode` | `True` | Binary append mode for uncompressed log files; compressed ones are always binary |
+| `binary_mode` | `True` | Uncompressed logs: `\n` line ends, and a character the encoding lacks is escaped; `False` writes as a text file does (the platform's line ends; a record the encoding cannot hold is dropped with a logging error). Compressed logs are always binary |
 | `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` = off) |
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
 | `noLog` | `False` | Disable file logging |
@@ -180,6 +179,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.49 from 6.48
 
+- With `binary_mode=False`, a signal handler that logs to a plain (uncompressed) log no longer loses its record, with a `reentrant call` traceback, when the signal lands while the main thread writes the log: a text-mode log is written unbuffered too, each line encoded as the text layer did (line ends, strict errors, one byte order mark for `utf-16` or `utf-8-sig`). On a full disk it now drops each record it cannot write and cuts back a partial line, as a binary plain log does since 6.48; 6.48 kept the first few KiB of them in its buffer. An unknown `encoding` now reports `unknown encoding: ...` (6.48: `[Errno 9] Bad file descriptor`). Nothing to change.
 - A signal handler that logs the first record after midnight while the main thread writes to stdout no longer stops that day's log cleanup with `Failed to scan ... reentrant call` on stderr: the cleanup thread now scans the log folder too, so the record only starts it. The cleanup's lines (`Compressing log dir ...`) name `Tee_Logger` as their caller, and can come after the program's first records. Nothing to change.
 
 ## Upgrading to 6.48 from 6.47
