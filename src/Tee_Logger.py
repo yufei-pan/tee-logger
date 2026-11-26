@@ -620,7 +620,7 @@ def _format_for_stream(handler, record):
 
     A binary log ends it with ``\\n`` and escapes a character its encoding lacks. A text-mode plain log
     (``binary_mode=False``) is encoded as a text file writes it: every ``\\n`` as ``os.linesep``, and
-    strict errors. Neither has the byte order mark: that goes once at a new file's start (a plain log's
+    strict errors. Neither has the byte order mark: that goes at a new file's start (a plain log's
     ``emit``, a compressed log's first member).
     """
     line = handler.format(record) + '\n'
@@ -997,9 +997,9 @@ class teeLogger:
         disable_colors: Disable ANSI colors for console helpers. The default
             (``...``) disables them when the stream is not a terminal.
         encoding: Text encoding for log files (default ``utf-8``); ``'locale'`` is the
-            locale's. A byte order mark (``utf-16``, ``utf-32``, ``utf-8-sig``) is written
-            once, at the start of a new file. An unknown name is reported at the start, and
-            records go to stderr.
+            locale's. A byte order mark (``utf-16``, ``utf-32``, ``utf-8-sig``) goes at the
+            start of a new file, not before each record. An unknown name is reported at the
+            start, and records go to stderr.
         in_place_compression: Write compressed logs directly (``zstd``/``zst``,
             ``xz``/``lzma``, ``gzip``, ``bz2``), or ``True`` for the first of
             those available in this Python build. A backend whose module is
