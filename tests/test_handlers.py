@@ -190,6 +190,19 @@ def test_a_text_mode_log_has_one_byte_order_mark_at_its_start(tmp_path, encoding
     assert "﻿" not in text and "first run" in text and "second run" in text, text
 
 
+def test_two_text_mode_logs_opening_a_new_file_write_one_mark(tmp_path):
+    # the mark goes in only while the file is empty, so a second writer that opened it at the same
+    # time adds none (6.48's text layer decided at the open, and both wrote one)
+    path = tmp_path / "shared.log"
+    first, second = (teeLogger.BinFileHandler(str(path), "a", "utf-16") for _ in range(2))
+    for handler, msg in ((first, "from the first"), (second, "from the second")):
+        handler.emit(logging.makeLogRecord({"msg": msg}))
+        handler.close()
+    data = path.read_bytes()
+    assert data.count("".encode("utf-16")) == 1 and data.startswith("".encode("utf-16")), data
+    assert data.decode("utf-16").split(os.linesep)[:2] == ["from the first", "from the second"], data
+
+
 def test_a_text_mode_log_drops_a_record_its_encoding_cannot_hold(tmp_path):
     # strict, as a text file: the record is dropped with a logging error (a binary log escapes the
     # character instead), and the next one is written
@@ -211,8 +224,10 @@ def test_a_text_mode_log_with_an_unknown_encoding_says_so(tmp_path, capsys):
     # had just opened. Now the name is checked before the file is opened.
     tl = make_tee_logger(tmp_path, binary_mode=False, encoding="no-such-codec")
     err = capsys.readouterr().err
+    handlers = list(tl.logger.handlers)
     close_tee_logger(tl)
     assert "unknown encoding: no-such-codec" in err and "Bad file descriptor" not in err, err
+    assert not any(isinstance(h, logging.FileHandler) for h in handlers), handlers  # no log file, as with 6.48
 
 
 def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_log_in_the_locales_encoding(tmp_path):
