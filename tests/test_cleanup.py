@@ -499,3 +499,21 @@ def test_a_cleanup_that_cannot_start_a_thread_is_reported(tmp_path, monkeypatch)
     assert errors.getvalue().count("Failed to start the cleanup") == 2, errors.getvalue()
     assert "can't start new thread" in errors.getvalue()
     assert "after midnight" in Path(tl.logFileName).read_text(encoding="utf-8")
+
+
+def test_a_start_with_nothing_to_clean_starts_no_thread(tmp_path, monkeypatch):
+    # a daemon that forks right after the constructor must not fork a thread of ours along: Python
+    # 3.12 and later warn about a fork with threads, and a lock such a thread holds stays held in
+    # the child. Midnight's scan runs in the thread; the start's runs in the constructor.
+    started = []
+    real_start = threading.Thread.start
+
+    def start(self):
+        started.append(self.name)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    tl = make_tee_logger(tmp_path, compressLogAfterMonths=1, deleteLogAfterYears=1)
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert "teeLogger-cleanup" not in started, started
