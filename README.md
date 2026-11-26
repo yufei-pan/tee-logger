@@ -134,7 +134,7 @@ On initialization and at each midnight rollover, `{programName}_log/` is scanned
 1. **Delete** folders and archives older than `deleteLogAfterYears`
 2. **Compress** folders older than `compressLogAfterMonths` to `.tar.xz`
 
-Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder named like a date that is not one (`2020-13-45`) is skipped, with a message on stderr. The work runs in a background thread; the program exits only after an archive in progress is finished. `cleanup_old_logs()` runs the same maintenance synchronously.
+Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder named like a date that is not one (`2020-13-45`) is skipped, with a message on stderr. The scan and the work run in a background thread; the program exits only after an archive in progress is finished. `cleanup_old_logs()` runs the same maintenance synchronously.
 
 Compression uses system `tar`+`xz` when available, otherwise Python's `tarfile`. It is safe against crashes and concurrent cleanups: the folder is first renamed to `YYYY-MM-DD.compressing-<pid>/`, the archive is written to a temporary file, flushed to disk (fsync) and renamed into place, the directory is flushed too, and only then is the folder deleted. If archiving or the flush of the archive fails, the folder is put back; if the directory flush fails, the claim stays with the logs in it; a claim left by a crashed process is picked up again after 24 hours.
 
@@ -177,6 +177,10 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.49 from 6.48
+
+- A signal handler that logs the first record after midnight while the main thread writes to stdout no longer stops that day's log cleanup with `Failed to scan ... reentrant call` on stderr: the cleanup thread now scans the log folder too, so the record only starts it. The cleanup's lines (`Compressing log dir ...`) name `Tee_Logger` as their caller, and can come after the program's first records. Nothing to change.
 
 ## Upgrading to 6.48 from 6.47
 
