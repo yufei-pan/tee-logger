@@ -119,7 +119,7 @@ def test_constructor_does_not_wait_for_cleanup(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(Tee_Logger, "compress_folder", slow_compress)
-    tl = make_tee_logger(tmp_path, programName="bg", compressLogAfterMonths=1, wait_cleanup=False)
+    tl = make_tee_logger(tmp_path, programName="bg", compressLogAfterMonths=1)
     try:
         assert started.wait(5), "cleanup never ran in this process"
     finally:
@@ -478,16 +478,24 @@ def test_the_cleanups_lines_name_this_module_as_their_caller(tmp_path):
 
 
 def test_a_cleanup_that_cannot_start_a_thread_is_reported(tmp_path, monkeypatch):
-    # a process at its thread limit: the logger still starts, and says the cleanup did not
+    # a process at its thread limit: the logger still starts, and the record that crosses midnight is
+    # still written, each saying the cleanup did not start (6.48 raised from the constructor, or from
+    # the program's own log call)
+    name = "no_thread"
+    _seed_day(tmp_path / f"{name}_log", "2020-06-01")  # something to do at the start
+
     def cannot_start(self):
         raise RuntimeError("can't start new thread")
 
     errors = io.StringIO()
     monkeypatch.setattr(sys, "stderr", errors)
     monkeypatch.setattr(threading.Thread, "start", cannot_start)
-    tl = make_tee_logger(tmp_path)
+    tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    tl.info("after midnight")
     monkeypatch.undo()
-    tl.info("still logging")
     close_tee_logger(tl)
-    assert "Failed to start the cleanup" in errors.getvalue() and "can't start new thread" in errors.getvalue()
-    assert "still logging" in Path(tl.logFileName).read_text(encoding="utf-8")
+    assert errors.getvalue().count("Failed to start the cleanup") == 2, errors.getvalue()
+    assert "can't start new thread" in errors.getvalue()
+    assert "after midnight" in Path(tl.logFileName).read_text(encoding="utf-8")

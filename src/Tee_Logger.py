@@ -1102,7 +1102,9 @@ class teeLogger:
                 handler.addFilter(self._switch_day)  # no day to switch here; it fills the caller field
                 self._add_handler(handler)
         self.info(f'>>>>>>>>>>>>>>>>>>>Starting {programName} at {self.currentDateTime}<<<<<<<<<<<<<<<<<')
-        self._start_background_cleanup()
+        tasks = self._scan_for_cleanup()
+        if tasks:
+            self._start_background_cleanup(tasks)
 
     def _diagnose(self, msg, level='error'):
         _report(msg, level, self.disable_colors)
@@ -1225,7 +1227,7 @@ class teeLogger:
         """Decide which entries under ``logsDir`` to compress or delete.
 
         Returns ``(path, action)`` pairs; calling ``action()`` does the work. Its lines name this
-        module as their caller (``callerStackDepth=3``: this frame), as the cleanup thread runs it.
+        module as their caller (``callerStackDepth=3``: this frame): at midnight the cleanup thread runs it.
         """
         if self.noLog or not os.path.isdir(self.logsDir):
             return []
@@ -1279,25 +1281,30 @@ class teeLogger:
                 self._diagnose(message)
                 self.log_with_caller_info('error', message, callerStackDepth=2)
 
-    def _start_background_cleanup(self):
-        """Start log maintenance, the folder scan included, in a background thread.
+    def _scan_for_cleanup(self):
+        """``_plan_cleanup()``, with a failure reported instead of raised."""
+        try:
+            return self._plan_cleanup()
+        except Exception as e:
+            self._diagnose(f'Failed to scan {self.logsDir} for old logs: {e}')
+            return []
 
-        Only the start runs in the caller: at midnight that is the record that crossed it, which
-        can be a signal handler's, inside whatever its thread was doing (a stdout write, a lock).
+    def _start_background_cleanup(self, tasks=None):
+        """Run log maintenance in a background thread.
+
+        The constructor scans the folder itself and passes the ``tasks``, so a start with nothing to
+        do leaves no thread running (a daemon that forks right after it forks no thread). The record
+        that crosses midnight passes none, and the thread scans: that record can be a signal
+        handler's, run inside whatever its thread was doing (a stdout write, a lock).
         """
         try:
             # Not a daemon: interpreter exit waits for an archive in progress to finish.
-            threading.Thread(target=self._background_cleanup, name='teeLogger-cleanup').start()
+            threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup').start()
         except Exception as e:  # out of threads: the next start or midnight tries again
             self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')
 
-    def _background_cleanup(self):
-        try:
-            tasks = self._plan_cleanup()
-        except Exception as e:
-            self._diagnose(f'Failed to scan {self.logsDir} for old logs: {e}')
-            return
-        self._run_cleanup_tasks(tasks)
+    def _background_cleanup(self, tasks):
+        self._run_cleanup_tasks(self._scan_for_cleanup() if tasks is None else tasks)
 
     def cleanup_old_logs(self):
         """Compress or delete day-folders under ``logsDir`` based on age settings (blocking)."""

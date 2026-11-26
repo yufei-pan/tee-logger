@@ -13,18 +13,14 @@ def unique_name(prefix: str = "tl") -> str:
 
 
 def wait_for_cleanup(timeout=10):
-    """Wait for the log cleanup threads running now: every start and every midnight begins one."""
+    """Wait for the log cleanup threads running now: every midnight begins one, and a start with work to do."""
     for thread in threading.enumerate():
         if thread.name == "teeLogger-cleanup":
             thread.join(timeout)
 
 
-def make_tee_logger(tmp_path, program_name=None, wait_cleanup=True, **kwargs):
-    """Build a teeLogger rooted at tmp_path with safe defaults for tests.
-
-    It returns once the cleanup the start began has finished, as a test that then adds day
-    folders must not race it (``wait_cleanup=False`` leaves it running).
-    """
+def make_tee_logger(tmp_path, program_name=None, **kwargs):
+    """Build a teeLogger rooted at tmp_path with safe defaults for tests."""
     kwargs.setdefault("suppressPrintout", True)
     kwargs.setdefault("disable_colors", True)
     kwargs.setdefault("compressLogAfterMonths", 0)
@@ -32,10 +28,7 @@ def make_tee_logger(tmp_path, program_name=None, wait_cleanup=True, **kwargs):
     name = program_name or unique_name()
     kwargs.setdefault("programName", name)
     kwargs.setdefault("systemLogFileDir", str(tmp_path))
-    tl = teeLogger(**kwargs)
-    if wait_cleanup:
-        wait_for_cleanup()
-    return tl
+    return teeLogger(**kwargs)
 
 
 def close_tee_logger(tl):
