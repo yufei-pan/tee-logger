@@ -1,3 +1,4 @@
+import functools
 import logging
 import os
 import sys
@@ -175,7 +176,8 @@ def test_a_text_mode_log_writes_the_platforms_line_ends(tmp_path, monkeypatch, b
 def test_a_text_mode_log_drops_a_record_its_encoding_cannot_hold(tmp_path):
     # strict, as a text file: the record is dropped with a logging error (a binary log escapes the
     # character instead), and the next one is written
-    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="ascii")
+    # a name of its own: the random one can hold "caf" in its hex digits, in the start line
+    tl = make_tee_logger(tmp_path, programName="drop_unencodable", binary_mode=False, encoding="ascii")
     (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
     errors = []
     handler.handleError = lambda record: errors.append(__import__("sys").exc_info()[1])
@@ -371,24 +373,74 @@ def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, 
 
 
 @pytest.mark.parametrize("kind", LOG_KINDS)
-def test_an_unknown_encoding_is_reported_at_the_start(tmp_path, monkeypatch, capsys, kind):
-    # every handler checks the name before it opens its file; records then go to stderr. 6.49's binary and
-    # compressed logs opened an empty file and failed each record with a logging error. 6.48's text-mode
-    # log opened the file through a text layer, whose failure closed the file descriptor before teeLogger
-    # closed it again: "[Errno 9] Bad file descriptor", or a descriptor another thread had just opened.
+def test_an_unknown_encoding_is_reported_once_and_the_log_is_written_in_utf8(tmp_path, monkeypatch, capsys, kind):
+    # checked in the constructor before any directory is tried, and replaced by utf-8 (not the locale's), as an
+    # invalid in_place_compression takes the default chain. 6.50 took it for a directory that cannot be written:
+    # "unknown encoding: utf-8-bom" twice, with "Failed to create log file! Trying a private directory ..." and
+    # "Failed to create a fallback log file", an empty day folder in the log directory and in the fallback one,
+    # and records on stderr only (6.48's text mode said "[Errno 9] Bad file descriptor" instead).
+    import locale
+
     import Tee_Logger
 
-    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(tmp_path / "shared"))
-    tl = make_tee_logger(tmp_path, encoding="no-such-codec", **_log_kind(kind))
+    shared = tmp_path / "shared"  # the system temp dir, where the private fallback directory goes
+    shared.mkdir()
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(shared))
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    if hasattr(locale, "getencoding"):
+        monkeypatch.setattr(locale, "getencoding", lambda: "latin-1")
+    tl = make_tee_logger(tmp_path, encoding="utf-8-bom", **_log_kind(kind))  # Python's name is utf-8-sig
     start = capsys.readouterr().err
-    tl.info("still seen")
-    handlers = list(tl.logger.handlers)
+    tl.info("caf\u00e9 still logged")
     close_tee_logger(tl)
     after = capsys.readouterr().err
-    assert "unknown encoding: no-such-codec" in start and "Bad file descriptor" not in start, start
-    assert "still seen" in after and "Logging error" not in after, after
-    assert not any(isinstance(h, logging.FileHandler) for h in handlers), handlers
-    assert find_log_files(tmp_path) == []
+    assert start.splitlines() == ["[WARNING] Unknown encoding 'utf-8-bom', using utf-8 instead"], start
+    assert "still logged" not in after and "Logging error" not in after, after
+    assert tl.encoding == "utf-8"
+    assert "caf\u00e9 still logged".encode("utf-8") in read_log_bytes(tl.logFileName)
+    days = [p for p in (tmp_path / (tl.name + "_log")).iterdir() if p.is_dir()]
+    assert len(days) == 1 and Path(tl.logFileName).parent == days[0], (days, tl.logFileName)
+    assert list(shared.iterdir()) == []  # the private fallback directory was never tried
+
+
+@pytest.mark.parametrize("name", ["undefined", "rot13", 123])
+def test_a_name_that_is_no_text_encoding_is_taken_as_an_unknown_one(tmp_path, capsys, name):
+    # not only a LookupError: "undefined" raises UnicodeError and a name that is no str TypeError, and neither
+    # may leave the constructor (6.50 logged to stderr for them)
+    tl = make_tee_logger(tmp_path, encoding=name)
+    start = capsys.readouterr().err
+    tl.info("caf\u00e9 still logged")
+    close_tee_logger(tl)
+    assert start.splitlines() == [f"[WARNING] Unknown encoding {name!r}, using utf-8 instead"], start
+    assert tl.encoding == "utf-8"
+    assert "caf\u00e9 still logged".encode("utf-8") in read_log_bytes(tl.logFileName)
+
+
+@pytest.mark.parametrize("kind", ["binary", "text"] + LOG_KINDS[2:])
+def test_a_handler_made_on_its_own_fails_on_an_unknown_encoding_before_it_opens_its_file(tmp_path, kind):
+    # with the error a text file's open raises, and no empty file left behind as that open leaves; a teeLogger
+    # checks the name before it makes one, so only a handler that a program makes itself
+    # (teeLogger.BinFileHandler) meets this
+    import Tee_Logger
+
+    path = tmp_path / "mine.log"
+    if kind in ("binary", "text"):
+        make = functools.partial(teeLogger.BinFileHandler, str(path), "ab" if kind == "binary" else "a")
+    else:
+        make = functools.partial(Tee_Logger._CompressedFileHandler, str(path), _log_kind(kind)["in_place_compression"])
+    with pytest.raises(LookupError):
+        make(encoding="utf-8-bom")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("given, in_use", [(None, "utf-8"), ("UTF8", "UTF8"), ("utf-16", "utf-16"), ("latin-1", "latin-1")])
+def test_a_logger_names_the_encoding_its_log_is_written_in(tmp_path, given, in_use):
+    # a name Python knows is kept as given, and none is utf-8, teeLogger's default (6.50 the same); for "locale"
+    # and an unknown name, see the tests beside this one
+    tl = make_tee_logger(tmp_path, encoding=given)
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    close_tee_logger(tl)
+    assert tl.encoding == handler.encoding == in_use
 
 
 @pytest.mark.parametrize("kind", LOG_KINDS)
@@ -409,7 +461,8 @@ def test_a_log_takes_the_encoding_named_locale(tmp_path, monkeypatch, capsys, ki
     tl.info("caf\u00e9 in the locale's encoding")
     close_tee_logger(tl)
     err = capsys.readouterr().err
-    assert "unknown encoding" not in err and "Logging error" not in err, err
+    assert "unknown encoding" not in err.lower() and "Logging error" not in err, err
+    assert tl.encoding == "latin-1"  # the encoding in use, its name as the locale gives it (6.50 kept "locale")
     assert b"caf\xe9 in the locale's encoding" in read_log_bytes(tl.logFileName)
 
 

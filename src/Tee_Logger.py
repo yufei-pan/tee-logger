@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.50'
+version = '6.51'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -604,8 +604,8 @@ def _log_encoding(encoding):
 
     ``None`` and ``'locale'`` mean what they mean to a text file: its default, and the locale's
     encoding. The mark is what the encoding writes for no text (``utf-16``, ``utf-32``,
-    ``utf-8-sig``). An unknown name raises here, so a handler fails when it is made, before it opens
-    its file.
+    ``utf-8-sig``). An unknown name raises here: teeLogger's constructor asks first and takes utf-8
+    for it, and a handler made on its own fails when it is made, before it opens its file.
     """
     if encoding in (None, 'locale'):
         import locale
@@ -723,6 +723,21 @@ def _resolve_compression(requested, disable_colors=...):
             'warning', disable_colors)
     return None
 
+def _compressor(backend, level):
+    """Return ``compress()`` of ``backend`` at ``level`` (None: teeLogger's default for it).
+
+    A level the backend refuses raises ValueError here, not at every flush: teeLogger's constructor
+    asks first and takes the default level for it, and a handler made on its own fails when it is made.
+    """
+    module, _suffix, default_level, level_arg = _COMPRESSION_BACKENDS[backend]
+    compress = functools.partial(importlib.import_module(module).compress,
+                                 **{level_arg: default_level if level is None else level})
+    try:
+        compress(b'')
+    except Exception as e:
+        raise ValueError(f'{backend} refuses compression_level {level!r} ({str(e) or type(e).__name__})') from None
+    return compress
+
 # Longest single wait of the background flusher. Event.wait() raises OverflowError for a
 # timeout of threading.TIMEOUT_MAX or more, so a long interval is waited in slices of this
 # length; it is far below TIMEOUT_MAX on every platform.
@@ -749,13 +764,7 @@ class _CompressedFileHandler(_LogFileHandler):
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
         encoding, self._mark = _log_encoding(encoding)  # an unknown encoding fails here, before the open
-        module, _suffix, default_level, level_arg = _COMPRESSION_BACKENDS[backend]
-        self._compress = functools.partial(importlib.import_module(module).compress,
-                                           **{level_arg: default_level if level is None else level})
-        try:
-            self._compress(b'')  # a level the backend refuses fails here, not at every flush
-        except Exception as e:
-            raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+        self._compress = _compressor(backend, level)  # a level the backend refuses fails here
         # the mark as a member of its own, made once: flush() writes it ahead of a new file's first batch
         self._mark_member = self._compress(self._mark) if self._mark else b''
         self.flush_interval = flush_interval
@@ -1002,7 +1011,8 @@ class teeLogger:
         encoding: Text encoding for log files (default ``utf-8``); ``'locale'`` is the
             locale's. A byte order mark (``utf-16``, ``utf-32``, ``utf-8-sig``) goes at the
             start of a new file, not before each record. An unknown name is reported at the
-            start, and records go to stderr.
+            start, and the log is written in utf-8. ``tl.encoding`` is the encoding the log
+            is written in.
         in_place_compression: Write compressed logs directly (``zstd``/``zst``,
             ``xz``/``lzma``, ``gzip``, ``bz2``), or ``True`` for the first of
             those available in this Python build. A backend whose module is
@@ -1011,7 +1021,9 @@ class teeLogger:
         collapse_single_day_logs: One log file per day. Defaults to ``True`` when
             ``in_place_compression`` is set.
         compression_level: Backend-specific level/preset (optional). Note that
-            ``xz`` presets 7-9 use several hundred MB of RAM per logger.
+            ``xz`` presets 7-9 use several hundred MB of RAM per logger. A numeric string
+            such as ``'5'`` is taken as the number. A level the backend refuses is
+            reported at the start, and the default level is used.
         binary_mode: Write uncompressed log files with ``\\n`` line ends, escaping a
             character the encoding lacks (default ``True``); ``False`` writes them as a
             text file does: the platform's line ends, and a record the encoding cannot
@@ -1038,7 +1050,7 @@ class teeLogger:
         file's default, and ``'locale'`` the locale's, in either mode.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
-            # an unknown encoding fails here, before the file is opened, as a text file's open did
+            # an unknown encoding fails here, before the file is opened (a text file's open made the file first)
             encoding, self._mark = _log_encoding(encoding)
             super().__init__(filename, mode, encoding=None if 'b' in mode else encoding, delay=delay)
             self.encoding = encoding
@@ -1090,9 +1102,14 @@ class teeLogger:
         self.deleteLogAfterYears = deleteLogAfterYears
         self.suppressPrintout = suppressPrintout
         self.fileDescriptorLength = fileDescriptorLength
-        if not encoding:
+        # checked here, before any directory is tried: 6.50 checked it as the log file's handler was made,
+        # took a name it refused for a directory that cannot be written, and logged to stderr only
+        try:
+            encoding = _log_encoding(encoding or 'utf-8')[0]
+        except Exception:  # unknown (LookupError), no text encoding ('rot13'), not a str (TypeError)
+            self._diagnose(f'Unknown encoding {encoding!r}, using utf-8 instead', 'warning')
             encoding = 'utf-8'
-        self.encoding = encoding
+        self.encoding = encoding  # the encoding the log is written in: 'locale' is the locale's name
         self.in_place_compression = _resolve_compression(in_place_compression, disable_colors=self.disable_colors)
         # only a compressed log file uses it, so it is not checked elsewhere
         if self.in_place_compression and not self.noLog and systemLogFileDir not in _NULL_DIRS:
@@ -1120,6 +1137,17 @@ class teeLogger:
             self.logFileName = '/dev/null'
             self._add_handler(logging.NullHandler())
             return
+        if self.in_place_compression and self._compression_level is not None:
+            if isinstance(self._compression_level, str):
+                try:  # '5' from a config file or the environment, as flush_interval takes '30'
+                    self._compression_level = int(self._compression_level)
+                except ValueError:
+                    pass  # no number: the backend refuses it below
+            try:  # only a compressed log file uses it; checked once, before any directory is tried
+                _compressor(self.in_place_compression, self._compression_level)
+            except ValueError as e:
+                self._compression_level = None
+                self._diagnose(f'{e}, using {_COMPRESSION_BACKENDS[self.in_place_compression][2]} (the default) instead', 'warning')
         if not self._try_file_logging(os.path.abspath(systemLogFileDir)):
             self._diagnose('Failed to create log file! Trying a private directory under the system temp dir')
             fallbackDir = _private_fallback_dir(self.disable_colors)

@@ -49,19 +49,107 @@ def test_compression_roundtrip(tmp_path, backend, binary_mode, collapse):
         assert TIME_IN_NAME.search(path.name) is not None
 
 
-@pytest.mark.parametrize("backend, level", [("gzip", 10), ("bz2", 0), ("xz", 99), ("zstd", 99), ("gzip", "high")])
-def test_a_level_the_backend_refuses_fails_when_the_logger_is_made(tmp_path, monkeypatch, capsys, backend, level):
-    # rather than at every flush, which would drop every record; records go to stderr instead
+# "high" is a string that is no number: refused, as a number the backend refuses is ("5" is taken as 5, below)
+REFUSED_LEVELS = [("gzip", 10), ("bz2", 0), ("xz", 99), ("zstd", 99), ("gzip", "high")]
+
+
+@pytest.mark.parametrize("backend, level", REFUSED_LEVELS)
+def test_a_level_the_backend_refuses_is_reported_once_and_its_default_level_used(tmp_path, monkeypatch, capsys,
+                                                                                  backend, level):
+    # checked in the constructor before any directory is tried, as an unknown encoding is. 6.50 checked it as the
+    # log file's handler was made and took it for a directory that cannot be written: the error twice, with
+    # "Failed to create log file! Trying a private directory ..." and "Failed to create a fallback log file", an
+    # empty day folder in the log directory and in the fallback one, and records on stderr only.
+    _skip_if_unavailable(backend)
+    import logging
+
+    import Tee_Logger
+
+    shared = tmp_path / "shared"  # the system temp dir, where the private fallback directory goes
+    shared.mkdir()
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(shared))
+    tl = make_tee_logger(tmp_path, in_place_compression=backend, compression_level=level)
+    start = capsys.readouterr().err
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    tl.info("still logged")
+    close_tee_logger(tl)
+    after = capsys.readouterr().err
+    (line,) = start.splitlines()
+    assert line.startswith(f"[WARNING] {backend} refuses compression_level {level!r} ("), start
+    _module, _suffix, default_level, level_arg = Tee_Logger._COMPRESSION_BACKENDS[backend]
+    assert line.endswith(f"), using {default_level} (the default) instead"), start
+    assert "still logged" not in after and "Logging error" not in after, after
+    assert handler._compress.keywords == {level_arg: default_level}
+    assert "still logged" in read_log_text(tl.logFileName)
+    days = [p for p in (tmp_path / (tl.name + "_log")).iterdir() if p.is_dir()]
+    assert len(days) == 1 and Path(tl.logFileName).parent == days[0], (days, tl.logFileName)
+    assert list(shared.iterdir()) == []  # the private fallback directory was never tried
+
+
+@pytest.mark.parametrize("backend", ["gzip", "bz2", "xz", "zstd"])
+def test_a_numeric_string_level_is_taken_as_the_number(tmp_path, capsys, backend):
+    # a level from a config file or the environment, as flush_interval takes '30'
+    _skip_if_unavailable(backend)
+    import logging
+
+    import Tee_Logger
+
+    tl = make_tee_logger(tmp_path, in_place_compression=backend, compression_level="5")
+    start = capsys.readouterr().err
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    tl.info("still logged")
+    close_tee_logger(tl)
+    assert start == "", start
+    assert handler._compress.keywords == {Tee_Logger._COMPRESSION_BACKENDS[backend][3]: 5}
+    assert "still logged" in read_log_text(tl.logFileName)
+
+
+@pytest.mark.parametrize("kwargs", [{"noLog": True}, {"systemLogFileDir": "/dev/null"}], ids=["noLog", "null directory"])
+def test_a_level_is_not_checked_when_no_log_file_is_written(tmp_path, monkeypatch, capsys, kwargs):
+    # only a compressed log file uses it, so no check is made, and no warning given, when none is written
+    import Tee_Logger
+
+    calls = []
+    monkeypatch.setattr(Tee_Logger, "_compressor", lambda *args: calls.append(args))
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", compression_level=10, **kwargs)
+    close_tee_logger(tl)
+    assert calls == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_refusal_with_no_text_names_its_type(tmp_path, monkeypatch, capsys):
+    # a MemoryError has none: xz preset 9 under a memory limit. The default level is the route that works.
+    import gzip
+    import logging
+
+    real = gzip.compress
+
+    def compress(data, compresslevel=9):
+        if compresslevel != 1:
+            raise MemoryError()
+        return real(data, compresslevel=compresslevel)
+
+    monkeypatch.setattr(gzip, "compress", compress)
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", compression_level=9)
+    start = capsys.readouterr().err
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    tl.info("still logged")
+    close_tee_logger(tl)
+    assert start.splitlines() == ["[WARNING] gzip refuses compression_level 9 (MemoryError), using 1 (the default) instead"], start
+    assert handler._compress.keywords == {"compresslevel": 1}
+    assert "still logged" in read_log_text(tl.logFileName)
+
+
+@pytest.mark.parametrize("backend, level", REFUSED_LEVELS)
+def test_a_compressed_handler_made_on_its_own_fails_on_a_level_its_backend_refuses(tmp_path, backend, level):
+    # when it is made, before it opens its file, not at every flush (which would drop every record); a teeLogger
+    # checks the level before it makes one
     _skip_if_unavailable(backend)
     import Tee_Logger
 
-    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(tmp_path / "shared"))
-    tl = make_tee_logger(tmp_path, in_place_compression=backend, compression_level=level)
-    tl.warning("still seen")
-    close_tee_logger(tl)
-    err = capsys.readouterr().err
-    assert f"{backend} refuses compression_level {level!r}" in err
-    assert "Failed to create log file" in err and "still seen" in err
+    with pytest.raises(ValueError, match=f"^{backend} refuses compression_level "):
+        Tee_Logger._CompressedFileHandler(str(tmp_path / "mine.log"), backend, level)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_compression_level_accepted(tmp_path):

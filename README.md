@@ -74,14 +74,14 @@ tl = teeLogger(noLog=True)
 | `disable_colors` | auto | Plain `[LEVEL] msg` output instead of ANSI colors; by default only when the stream is not a terminal |
 | `callerStackDepth` | `-1` | Auto-resolve direct caller; use `0+` for manual stack offset |
 | `in_place_compression` | `None` | `zstd`/`zst`, `xz`/`lzma`, `gzip`, `bz2`, or `True` (first available, in that order) |
-| `compression_level` | backend default | gzip/bz2 `compresslevel`, xz `preset`, zstd `level` (xz presets 7–9 need hundreds of MB of RAM) |
+| `compression_level` | gzip, bz2, xz `1`; zstd `3` | gzip/bz2 `compresslevel`, xz `preset`, zstd `level` (xz presets 7–9 need hundreds of MB of RAM); a numeric string such as `'5'` is taken as the number; a level the backend refuses is reported at the start, and the default is used |
 | `flush_interval` | `30` | Max seconds before compressed records reach disk; `0` = every record, `float('inf')` = only on WARNING+, per 1 MiB of records, and at close |
 | `binary_mode` | `True` | Uncompressed logs: `\n` line ends, and a character the encoding lacks is escaped; `False` writes as a text file does (the platform's line ends; a record the encoding cannot hold is dropped with a logging error). Compressed logs are always binary |
 | `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` = off) |
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
 | `noLog` | `False` | Disable file logging |
 | `fileDescriptorLength` | `15` | Width of `file:line` in log records |
-| `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and records go to stderr |
+| `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and the log is written in utf-8 |
 | `collapse_single_day_logs` | auto | One file per day when compressing in-place |
 
 Per-call override: `tl.info('msg', callerStackDepth=3)`.
@@ -176,6 +176,12 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.51 from 6.50
+
+- An unknown `encoding` (a slip such as `utf-8-bom` for `utf-8-sig`) is reported once at the start (`Unknown encoding 'utf-8-bom', using utf-8 instead`, on stderr), and the log is written in utf-8 in the log directory. 6.50 printed `unknown encoding: ...` twice with two lines about the log directory, left an empty day folder in the log directory and in the private fallback one, and sent the records to stderr only. Nothing to change.
+- A `compression_level` the backend refuses is handled the same way: reported once at the start (`gzip refuses compression_level 10 (...), using 1 (the default) instead`), and the log written at the default level. 6.50 had no log file then, with the same start lines and empty day folders; so `compression_level=10` with `in_place_compression=True` worked on Python 3.14 (zstd) and left no log file on 3.13 and older (xz, whose presets are 0 to 9). A numeric string such as `'5'` is taken as the number, as `flush_interval` takes `'30'`; 6.50 refused it. Nothing to change.
+- `tl.encoding` is the encoding the log is written in: for `encoding='locale'` the locale's encoding (such as `'UTF-8'`), where 6.50 kept `'locale'`, and `'utf-8'` for an unknown name. A name Python knows stays as given. Only a program that reads `tl.encoding` back sees this.
 
 ## Upgrading to 6.50 from 6.49
 

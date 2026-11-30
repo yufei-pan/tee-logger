@@ -9,3 +9,4 @@ same commit as the change. Keep this file under 20 KB: at the cap, merge lines b
 
 - **2026-10-29 tee-logger: Compressed log handlers**: anything appended to a shared file must be self-contained per write; expose the configuration (a backend name), not the classes behind it.
 - **2026-11-25 tee-logger: Byte order marks**: what an encoding writes once per text (a byte order mark) belongs to the file: encode each record without it and write it where the file is empty; in a compressed file only in the first member, as readers join the members into one text.
+- **2026-11-25 tee-logger: An unknown encoding**: check a setting where it is given, before the steps that use it, so a fallback meant for a step's own failure never runs for one no retry of the step can fix: report it once and go on with the default; an attribute a caller reads back holds the value in use, not the text given.

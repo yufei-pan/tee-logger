@@ -137,17 +137,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mark.
 - Approved: chief's decision, 2026-11-30 (C320), not the user's words: a known limitation.
 
-### An unknown `encoding` means no log file
-- Kind: deferred (6.51)
-- What the operator sees: `teeLogger(encoding='utf-8-bom')` (Python's name is `utf-8-sig`) prints
-  `unknown encoding: utf-8-bom`, `Failed to create log file! Trying a private directory under the system temp
-  dir`, the same error again and `Failed to create a fallback log file, logging to stderr`; records go to
-  stderr only, and an empty day folder is left in the log directory and in the fallback one. Every kind of log
-  since 6.50; a text-mode log before it.
-- Why: the name is checked where the log file's handler is made, and a handler that cannot be made is taken
-  for a directory that cannot be written.
-- Plan (6.51): check the name once in the constructor, before any directory is tried; report an unknown one
-  once and write utf-8, as an invalid `in_place_compression` takes the default chain. `tl.encoding` then holds
-  the name in use (today `'locale'` when that was given).
-- Revisit when: 6.51.
-- Noted: 2026-11-25, the 6.50 final review; a deferral, not asked.
