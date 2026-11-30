@@ -118,19 +118,36 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
 
-### In binary and compressed logs, an encoding with a byte order mark, an unknown encoding, and `'locale'`
-- Kind: deferred (6.50)
-- What the operator sees: with `binary_mode=True` (the default) or a compressed log, an `encoding` that writes a
-  byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) puts the mark before every record, so a log read back as
-  text has an invisible U+FEFF at the start of each line after the first (`grep '^2026'` finds one line). An
-  `encoding` that is unknown, or `'locale'` (a name only a text file knows), opens an empty log and fails each
-  record with `LookupError` and a logging error. A plain log with `binary_mode=False` has none of this: one
-  mark at a new file's start, `'locale'` the locale's encoding, an unknown name reported at the start. Binary
-  and compressed logs behaved this way in 6.47 and 6.48 too.
-- Why: the line is encoded one record at a time, and the checks that text mode got in 6.49 were not made for
-  the other modes.
-- Plan (6.50): in binary mode strip the mark from each line and write it while the file is empty, as text mode
-  does since 6.49; a compressed log gets its own answer (the mark in the first member only); the constructor
-  checks the encoding and resolves `'locale'` once for all three handlers.
-- Revisit when: 6.50.
-- Noted: 2026-11-25, the 6.49 final review (L1, L3); a deferral, not asked.
+### A new log file can get its byte order mark twice, or not at all
+- Kind: known limitation
+- What the operator sees: only with an `encoding` that has a byte order mark (`utf-16`, `utf-32`,
+  `utf-8-sig`). Writers that find a new log file empty at the same moment (processes of one program started
+  at once, or crossing midnight together; a signal handler's record during the file's first write) can each
+  write the mark, so a later line starts with an invisible U+FEFF and `grep '^2026'` on the decoded log
+  misses it. No record is lost. Forced with 2 and 8 processes released at once: a tenth to two fifths of new
+  plain files, up to a fifth of gzip ones and a tenth of xz ones, varying with the load. A signal handler's
+  first record after midnight, below WARNING, that comes in the instant a compressed log looks at the new
+  day's file can leave that file with no mark, which Python then reads as `utf-16-le` (or `utf-32-le`), not
+  `utf-16` (forced only; a window of about a microsecond). 6.49's binary and compressed logs put a mark
+  before every record, and its text mode had the two-writer case too.
+- Why: the mark is written where the file is empty, and the look at the file and the write are two steps.
+  Making them one needs a lock across processes that a signal handler could not take; writing the mark when
+  the file is opened ends the missing mark but met 4 to 5 times as many doubled ones in compressed logs.
+- Revisit when: someone needs such logs from programs started together, or finds a day's file without its
+  mark.
+- Approved: chief's decision, 2026-11-30 (C320), not the user's words: a known limitation.
+
+### An unknown `encoding` means no log file
+- Kind: deferred (6.51)
+- What the operator sees: `teeLogger(encoding='utf-8-bom')` (Python's name is `utf-8-sig`) prints
+  `unknown encoding: utf-8-bom`, `Failed to create log file! Trying a private directory under the system temp
+  dir`, the same error again and `Failed to create a fallback log file, logging to stderr`; records go to
+  stderr only, and an empty day folder is left in the log directory and in the fallback one. Every kind of log
+  since 6.50; a text-mode log before it.
+- Why: the name is checked where the log file's handler is made, and a handler that cannot be made is taken
+  for a directory that cannot be written.
+- Plan (6.51): check the name once in the constructor, before any directory is tried; report an unknown one
+  once and write utf-8, as an invalid `in_place_compression` takes the default chain. `tl.encoding` then holds
+  the name in use (today `'locale'` when that was given).
+- Revisit when: 6.51.
+- Noted: 2026-11-25, the 6.50 final review; a deferral, not asked.

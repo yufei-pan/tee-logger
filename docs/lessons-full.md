@@ -17,3 +17,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: a stream kept open per file left the day's gzip/zstd log unreadable when a killed run's tail was followed by a restarted or concurrent writer, and a forked child copied the open stream.
 - Original design was wrong because: it treated a shared, append-only file as one process's private stream, and exposed one class per format with format-specific constructor arguments (already broken once in 6.41).
 - Lesson: anything appended to a shared file must be self-contained per write; expose the configuration (a backend name), not the classes behind it.
+
+## 2026-11-25 tee-logger: Byte order marks
+- Changed: binary and compressed logs write the encoding's byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) at the start of a new file (a compressed log in its first member), where 6.49 and earlier put one before every record. Every handler resolves `'locale'` and checks the encoding when it is made, so an unknown name is reported at the start.
+- Why we had to change: such a log read back as text had U+FEFF at the start of every line after the first, so a search for lines starting with the date found one; `'locale'` and an unknown name opened an empty log and failed each record with a logging error.
+- Original design was wrong because: each record was encoded as a text of its own, so what an encoding writes once per text came with every record. Text mode got the once-per-file rule in 6.49 from the text layer it replaced; the other modes were never given it.
+- Lesson: what an encoding writes once per text (a byte order mark) belongs to the file, not the record: encode each record without it and write it where the file is empty. Readers join a file's compressed members into one text, so there it goes in the first member only; a member stays self-contained as compressed data, not as text.

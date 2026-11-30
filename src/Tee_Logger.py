@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.49'
+version = '6.50'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -599,17 +599,36 @@ def _private_fallback_dir(disable_colors=...):
     _report(f'Refusing to log to {path}: it {problem}', 'error', disable_colors)
     return None
 
+def _log_encoding(encoding):
+    """Return the encoding a log file is written in, and its byte order mark (``b''`` for most).
+
+    ``None`` and ``'locale'`` mean what they mean to a text file: its default, and the locale's
+    encoding. The mark is what the encoding writes for no text (``utf-16``, ``utf-32``,
+    ``utf-8-sig``). An unknown name raises here, so a handler fails when it is made, before it opens
+    its file.
+    """
+    if encoding in (None, 'locale'):
+        import locale
+        # from Python 3.11 the two differ in UTF-8 mode (the default from 3.15): a text file's default
+        # is utf-8 there, and "locale" is still the locale's own
+        named = getattr(locale, 'getencoding', None) if encoding else None
+        encoding = named() if named else locale.getpreferredencoding(False)
+    return encoding, ''.encode(encoding)
+
 def _format_for_stream(handler, record):
     """Format ``record`` as one line of bytes for ``handler.stream``.
 
     A binary log ends it with ``\\n`` and escapes a character its encoding lacks. A text-mode plain log
-    (``binary_mode=False``) is encoded as a text file writes it: every ``\\n`` as ``os.linesep``, strict
-    errors, and no byte order mark (``BinFileHandler.emit`` writes that once, at a new file's start).
+    (``binary_mode=False``) is encoded as a text file writes it: every ``\\n`` as ``os.linesep``, and
+    strict errors. Neither has the byte order mark: that goes at a new file's start (a plain log's
+    ``emit``, a compressed log's first member).
     """
     line = handler.format(record) + '\n'
     if 'b' in handler.mode:
-        return line.encode(handler.encoding, errors='namereplace')
-    return line.replace('\n', os.linesep).encode(handler.encoding)[len(handler._mark):]
+        line = line.encode(handler.encoding, errors='namereplace')
+    else:
+        line = line.replace('\n', os.linesep).encode(handler.encoding)
+    return line[len(handler._mark):] if handler._mark else line  # the slice alone costs ~35 ns a record
 
 class _LogFileHandler(logging.FileHandler):
     """A teeLogger log file: opened without following symlinks, and switched at midnight."""
@@ -729,6 +748,7 @@ class _CompressedFileHandler(_LogFileHandler):
     """
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
+        encoding, self._mark = _log_encoding(encoding)  # an unknown encoding fails here, before the open
         module, _suffix, default_level, level_arg = _COMPRESSION_BACKENDS[backend]
         self._compress = functools.partial(importlib.import_module(module).compress,
                                            **{level_arg: default_level if level is None else level})
@@ -736,6 +756,8 @@ class _CompressedFileHandler(_LogFileHandler):
             self._compress(b'')  # a level the backend refuses fails here, not at every flush
         except Exception as e:
             raise ValueError(f'{backend} refuses compression_level {level!r} ({e})') from None
+        # the mark as a member of its own, made once: flush() writes it ahead of a new file's first batch
+        self._mark_member = self._compress(self._mark) if self._mark else b''
         self.flush_interval = flush_interval
         # never replaced, only appended to and drained: see flush()
         self._batch = collections.deque()
@@ -806,7 +828,12 @@ class _CompressedFileHandler(_LogFileHandler):
                 self._last_flush = time.monotonic()
                 if not batch:
                     return
+                # compressed first, then the file looked at: a midnight switch during the compress (a signal
+                # handler's record) leaves the batch for the new file, and the mark is decided on that one
                 data = self._compress(b''.join(batch))
+                if self._mark and self.stream.seek(0, 2) == 0:  # (to the end: the size, in one call; see emit)
+                    # readers join the members into one text: the mark goes in a new file's first member only
+                    data = self._mark_member + data
                 write = self.stream.write
                 # From here to the write, no instruction can run a signal handler (no Python
                 # checks for one at a load or store of a local): once this is set, the write
@@ -972,7 +999,10 @@ class teeLogger:
             stack offset. Per-call overrides are supported on log methods.
         disable_colors: Disable ANSI colors for console helpers. The default
             (``...``) disables them when the stream is not a terminal.
-        encoding: Text encoding for log files (default ``utf-8``).
+        encoding: Text encoding for log files (default ``utf-8``); ``'locale'`` is the
+            locale's. A byte order mark (``utf-16``, ``utf-32``, ``utf-8-sig``) goes at the
+            start of a new file, not before each record. An unknown name is reported at the
+            start, and records go to stderr.
         in_place_compression: Write compressed logs directly (``zstd``/``zst``,
             ``xz``/``lzma``, ``gzip``, ``bz2``), or ``True`` for the first of
             those available in this Python build. A backend whose module is
@@ -1004,16 +1034,12 @@ class teeLogger:
         """Write log records to a plain file with optional binary mode.
 
         Each record is one unbuffered write of its encoded line. Text mode (``mode`` without
-        ``b``) encodes it as a text file would (see ``_format_for_stream``), in the locale's
-        encoding when none is given.
+        ``b``) encodes it as a text file would (see ``_format_for_stream``). No encoding means a text
+        file's default, and ``'locale'`` the locale's, in either mode.
         """
         def __init__(self, filename, mode='a', encoding=None, delay=False):
-            if 'b' not in mode and encoding in (None, 'locale'):
-                import locale
-                encoding = locale.getpreferredencoding(False)  # a text file's default, which "locale" names (3.10+)
-            # what the encoding writes for no text is its byte order mark (utf-16, utf-8-sig): a text log
-            # has it once, at the start of a new file; an unknown encoding fails here, as a text file's open did
-            self._mark = b'' if 'b' in mode else ''.encode(encoding)
+            # an unknown encoding fails here, before the file is opened, as a text file's open did
+            encoding, self._mark = _log_encoding(encoding)
             super().__init__(filename, mode, encoding=None if 'b' in mode else encoding, delay=delay)
             self.encoding = encoding
 
@@ -1024,9 +1050,13 @@ class teeLogger:
                 # formatted before the stream is looked up: a record whose __str__ logs the
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
-                stream = self.stream  # a signal handler's midnight switch may replace it during the write
-                if self._mark and os.fstat(stream.fileno()).st_size == 0:
+                # A signal handler's midnight switch can run after any call and closes the old stream, so
+                # the stream is looked up where it is used, with no call between a look and its use: one
+                # seek to the end (the file's size, as the file is appended to) in place of fileno() and
+                # fstat(), which left a descriptor that the switch could close in between, and the record lost
+                if self._mark and self.stream.seek(0, 2) == 0:
                     line = self._mark + line  # an empty file starts with the mark, as a text file did
+                stream = self.stream  # the record goes to the file the handler writes to now
                 written = stream.write(line)  # one write per record (issue 35046)
                 if written < len(line):
                     # an unbuffered write can be short (a full disk): cut the partial line, so

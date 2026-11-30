@@ -8,3 +8,4 @@ When one has to change, add the full entry to `lessons-full.md` and one line her
 same commit as the change. Keep this file under 20 KB: at the cap, merge lines before adding.
 
 - **2026-10-29 tee-logger: Compressed log handlers**: anything appended to a shared file must be self-contained per write; expose the configuration (a backend name), not the classes behind it.
+- **2026-11-25 tee-logger: Byte order marks**: what an encoding writes once per text (a byte order mark) belongs to the file: encode each record without it and write it where the file is empty; in a compressed file only in the first member, as readers join the members into one text.
