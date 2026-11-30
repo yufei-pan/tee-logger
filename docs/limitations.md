@@ -25,16 +25,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: when a write fails (a full disk), what it held is dropped: in a compressed log
   the batch, up to `flush_interval` seconds of records below WARNING, or a WARNING and the records before
-  it; in a plain (uncompressed) binary log, from 6.48, the record. Each failed write prints a logging error
-  on stderr, at exit too. A partial write is cut back, so the file stays readable and the next record
-  starts a line of its own, and once space is freed later records are written as usual. 6.43 kept gzip and
+  it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each failed
+  write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
+  readable and the next record starts a line of its own, and once space is freed later records are
+  written as usual. 6.43 kept gzip and
   zstd data in the open stream, which then often could not be read past that point; it dropped xz and bz2
   batches as now, and said nothing when that happened at exit. A plain log up to 6.47 kept the first 4 KiB
-  of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room; a
-  text-mode plain log (`binary_mode=False`) still does in 6.48.
+  of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room, and
+  a text-mode one (`binary_mode=False`) up to 6.48.
 - Why: keeping failed writes takes memory without bound while the disk stays full, plus retry logic. A
-  plain log is written unbuffered from 6.48, so that a signal handler's record is not lost in normal
-  running; keeping records through a full disk would need that buffer again.
+  plain log is written unbuffered (text mode from 6.49), so that a signal handler's record is not lost
+  in normal running; keeping records through a full disk would need that buffer again.
 - Revisit when: someone needs records kept through a full disk.
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)", whose question named the dropped
   batch, and "One per failure (Recommended)" for the reports. Plain logs: 2026-11-30, the user chose
