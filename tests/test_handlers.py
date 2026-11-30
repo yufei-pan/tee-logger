@@ -148,3 +148,117 @@ def test_stderr_fallback_handler_is_replaced_on_reinit(tmp_path, monkeypatch, ca
     assert "only-in-file" not in capsys.readouterr().err
     assert all(isinstance(h, logging.FileHandler) for h in tl.logger.handlers)
     close_tee_logger(tl)
+
+
+# --- a text-mode plain log (binary_mode=False) is encoded in emit() and written unbuffered (6.49) ---
+
+@pytest.mark.parametrize("binary_mode", [True, False])
+def test_a_text_mode_log_writes_the_platforms_line_ends(tmp_path, monkeypatch, binary_mode):
+    # as a text file does: every "\n" of a text-mode log is os.linesep ("\r\n" on Windows), the
+    # ones inside a record too; a binary log keeps "\n"
+    import Tee_Logger
+
+    monkeypatch.setattr(Tee_Logger.os, "linesep", "\r\n")
+    tl = make_tee_logger(tmp_path, binary_mode=binary_mode)
+    tl.info("first line\nsecond line")
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    data = Path(tl.logFileName).read_bytes()
+    if binary_mode:
+        assert b"\r" not in data and data.count(b"\n") == 3, data
+    else:
+        assert data.count(b"\r\n") == data.count(b"\n") == 3, data
+        assert data.endswith(b"first line\r\nsecond line\r\n"), data
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
+def test_a_text_mode_log_has_one_byte_order_mark_at_its_start(tmp_path, encoding):
+    # as a text file opened for appending: the mark only at the start of a new file, none when a
+    # later run appends to it
+    name = "mark_" + encoding.replace("-", "")
+    first = make_tee_logger(tmp_path, programName=name, binary_mode=False, encoding=encoding, collapse_single_day_logs=True)
+    first.info("first run")
+    close_tee_logger(first)
+    second = make_tee_logger(tmp_path, programName=name, binary_mode=False, encoding=encoding, collapse_single_day_logs=True)
+    second.info("second run")
+    close_tee_logger(second)
+    assert first.logFileName == second.logFileName
+    data = Path(first.logFileName).read_bytes()
+    mark = "".encode(encoding)
+    assert data.startswith(mark) and data.count(mark) == 1, data
+    text = data.decode(encoding)
+    assert "﻿" not in text and "first run" in text and "second run" in text, text
+
+
+def test_two_text_mode_logs_opening_a_new_file_write_one_mark(tmp_path):
+    # the mark goes in only while the file is empty, so a second writer that opened it at the same
+    # time adds none once the first has written (6.48's text layer decided at the open, and both wrote one)
+    path = tmp_path / "shared.log"
+    first, second = (teeLogger.BinFileHandler(str(path), "a", "utf-16") for _ in range(2))
+    for handler, msg in ((first, "from the first"), (second, "from the second")):
+        handler.emit(logging.makeLogRecord({"msg": msg}))
+        handler.close()
+    data = path.read_bytes()
+    assert data.count("".encode("utf-16")) == 1 and data.startswith("".encode("utf-16")), data
+    assert data.decode("utf-16").split(os.linesep)[:2] == ["from the first", "from the second"], data
+
+
+def test_a_text_mode_log_drops_a_record_its_encoding_cannot_hold(tmp_path):
+    # strict, as a text file: the record is dropped with a logging error (a binary log escapes the
+    # character instead), and the next one is written
+    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="ascii")
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    errors = []
+    handler.handleError = lambda record: errors.append(__import__("sys").exc_info()[1])
+    tl.info("café")
+    tl.info("after")
+    close_tee_logger(tl)
+    assert len(errors) == 1 and isinstance(errors[0], UnicodeEncodeError), errors
+    text = Path(tl.logFileName).read_text(encoding="ascii")
+    assert "caf" not in text and "after" in text, text
+
+
+def test_a_text_mode_log_with_an_unknown_encoding_says_so(tmp_path, capsys):
+    # 6.48 opened the file through a text layer, whose failure closed the file descriptor before
+    # teeLogger closed it again: "[Errno 9] Bad file descriptor", or a descriptor another thread
+    # had just opened. Now the name is checked before the file is opened.
+    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="no-such-codec")
+    err = capsys.readouterr().err
+    handlers = list(tl.logger.handlers)
+    close_tee_logger(tl)
+    assert "unknown encoding: no-such-codec" in err and "Bad file descriptor" not in err, err
+    assert not any(isinstance(h, logging.FileHandler) for h in handlers), handlers  # no log file, as with 6.48
+
+
+def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_log_in_the_locales_encoding(tmp_path, monkeypatch):
+    # teeLogger.BinFileHandler(path) is a text-mode log, as a text file opened without an encoding: the
+    # locale's encoding (not utf-8) and the platform's line ends (not a binary log's "\n")
+    import locale
+
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    path = tmp_path / "mine.log"
+    handler = teeLogger.BinFileHandler(str(path))
+    logger = logging.getLogger("bin_file_handler_defaults")
+    logger.addHandler(handler)
+    try:
+        logger.warning("caf\u00e9")
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    monkeypatch.undo()
+    assert path.read_bytes() == b"caf\xe9\r\n"
+
+
+def test_a_text_mode_log_takes_the_encoding_named_locale(tmp_path, capsys):
+    # "locale" is what a text file takes as the name of the locale's encoding (Python 3.10 and later),
+    # and 6.48's text layer took it; str.encode() knows no such codec
+    import locale
+
+    tl = make_tee_logger(tmp_path, binary_mode=False, encoding="locale")
+    tl.info("in the locale's encoding")
+    handlers = list(tl.logger.handlers)
+    close_tee_logger(tl)
+    assert "unknown encoding" not in capsys.readouterr().err
+    assert any(isinstance(h, logging.FileHandler) for h in handlers), handlers
+    assert "in the locale's encoding" in Path(tl.logFileName).read_text(encoding=locale.getpreferredencoding(False))

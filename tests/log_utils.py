@@ -1,6 +1,7 @@
 import bz2
 import gzip
 import lzma
+import threading
 import uuid
 from pathlib import Path
 
@@ -9,6 +10,13 @@ from Tee_Logger import teeLogger
 
 def unique_name(prefix: str = "tl") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+def wait_for_cleanup(timeout=10):
+    """Wait for the log cleanup threads running now: every midnight begins one, and a start with work to do."""
+    for thread in threading.enumerate():
+        if thread.name == "teeLogger-cleanup":
+            thread.join(timeout)
 
 
 def make_tee_logger(tmp_path, program_name=None, **kwargs):
@@ -24,6 +32,7 @@ def make_tee_logger(tmp_path, program_name=None, **kwargs):
 
 
 def close_tee_logger(tl):
+    wait_for_cleanup()  # one a midnight began, so it does not outlive the test
     if getattr(tl, "logger", None) is None:
         return
     for handler in list(tl.logger.handlers):

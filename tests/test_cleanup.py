@@ -1,8 +1,11 @@
 import datetime
 import errno
+import io
 import os
 import shutil
+import signal
 import stat
+import sys
 import tarfile
 import threading
 import time
@@ -13,7 +16,7 @@ import pytest
 
 import Tee_Logger
 from Tee_Logger import compress_folder
-from log_utils import close_tee_logger, make_tee_logger
+from log_utils import close_tee_logger, make_tee_logger, wait_for_cleanup
 
 def _backdate(path: Path, day: str):
     stamp = datetime.datetime.strptime(day, "%Y-%m-%d").timestamp() + 12 * 3600
@@ -410,3 +413,134 @@ def test_cleanup_leaves_a_folder_named_with_other_digits(tmp_path):
     assert not old.exists()
     assert all(other.is_dir() for other in others)
     close_tee_logger(tl)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
+def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stdout_write(tmp_path, monkeypatch):
+    # the first record after midnight begins that day's cleanup, and a signal handler's record does
+    # it inside whatever its thread was doing. 6.48 scanned the folder right there: inside a stdout
+    # write, the scan's "Compressing log dir" line met "reentrant call", and the cleanup waited for
+    # the next midnight. The signal is sent from inside stdout's raw write.
+    name = "sig_cleanup"
+    logs_dir = tmp_path / f"{name}_log"
+    day = (datetime.date.today() - datetime.timedelta(days=29)).isoformat()
+    _seed_day(logs_dir, day)  # compressed after 30 days: at the midnight two days on, not at the start
+    printed, armed = [], []
+
+    class SignalingRaw(io.RawIOBase):
+        def writable(self):
+            return True
+
+        def write(self, data):
+            if armed:
+                armed.pop()
+                os.kill(os.getpid(), signal.SIGUSR1)  # the handler runs here, inside BufferedWriter.write
+            printed.append(bytes(data))
+            return len(data)
+
+    errors = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(SignalingRaw(), 16), encoding="utf-8",
+                                                        write_through=True))
+    tl = make_tee_logger(tmp_path, program_name=name, suppressPrintout=False, compressLogAfterMonths=1)
+    assert (logs_dir / day).is_dir()
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.info("after-midnight"))
+    armed.append(True)
+    try:
+        print("a line of the program's own, longer than the buffer")
+    finally:
+        sent = not armed
+        del armed[:]  # a print held back in a buffer sends no signal once the handler is gone
+        signal.signal(signal.SIGUSR1, old)
+    wait_for_cleanup()
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert sent, "the signal was not sent"
+    assert "Failed" not in errors.getvalue() and "Logging error" not in errors.getvalue(), errors.getvalue()
+    assert (logs_dir / f"{day}.tar.xz").exists() and not (logs_dir / day).exists()
+    assert f"Compressing log dir {day}".encode() in b"".join(printed)
+    text = Path(tl.logFileName).read_text(encoding="utf-8")  # the new day's file holds both records
+    assert "after-midnight" in text and f"Compressing log dir {day}" in text, text
+
+
+def test_the_cleanups_lines_name_this_module_as_their_caller(tmp_path):
+    # the cleanup thread scans the folder, so its lines come from no line of the program's: they name
+    # the module's own, as the cleanup's error lines and the "Continued from" line do
+    import re
+
+    name = "cleanup_caller"
+    logs_dir = tmp_path / f"{name}_log"
+    _seed_day(logs_dir, "2020-06-01")
+    _seed_day(logs_dir, "2020-07-01", fresh=True)
+    tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
+    close_tee_logger(tl)
+    lines = [l for l in Path(tl.logFileName).read_text(encoding="utf-8").splitlines() if "log dir" in l or "Skipping" in l]
+    assert len(lines) == 2, lines
+    assert all(re.search(r"\[Tee_Logger:\d+ *\] (Compressing log dir 2020-06-01|Skipping .*2020-07-01)", l) for l in lines), lines
+
+
+def test_a_cleanup_that_cannot_start_a_thread_is_reported(tmp_path, monkeypatch):
+    # a process at its thread limit: the logger still starts, and the record that crosses midnight is
+    # still written, each saying the cleanup did not start (6.48 raised from the constructor, or from
+    # the program's own log call)
+    name = "no_thread"
+    _seed_day(tmp_path / f"{name}_log", "2020-06-01")  # something to do at the start
+
+    def cannot_start(self):
+        raise RuntimeError("can't start new thread")
+
+    errors = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    tl.info("after midnight")
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert errors.getvalue().count("Failed to start the cleanup") == 2, errors.getvalue()
+    assert "can't start new thread" in errors.getvalue()
+    assert "after midnight" in Path(tl.logFileName).read_text(encoding="utf-8")
+
+
+def test_a_start_with_nothing_to_clean_starts_no_thread(tmp_path, monkeypatch):
+    # a daemon that forks right after the constructor must not fork a thread of ours along: Python
+    # 3.12 and later warn about a fork with threads, and a lock such a thread holds stays held in
+    # the child. Midnight's scan runs in the thread; the start's runs in the constructor.
+    started = []
+    real_start = threading.Thread.start
+
+    def start(self):
+        started.append(self.name)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    tl = make_tee_logger(tmp_path, compressLogAfterMonths=1, deleteLogAfterYears=1)
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert "teeLogger-cleanup" not in started, started
+
+
+def test_the_cleanup_thread_is_no_daemon_when_a_daemon_thread_starts_it(tmp_path, monkeypatch):
+    # a thread takes "daemon" from the thread that starts it: when a daemon thread logged the first
+    # record after midnight, the exit did not wait for the cleanup and cut an archive off
+    daemons = []
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "teeLogger-cleanup":
+            daemons.append(self.daemon)
+        return real_start(self)
+
+    tl = make_tee_logger(tmp_path)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    worker = threading.Thread(target=tl.info, args=("after midnight",), daemon=True)
+    worker.start()
+    worker.join()
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert daemons == [False], daemons

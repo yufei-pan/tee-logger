@@ -25,16 +25,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: when a write fails (a full disk), what it held is dropped: in a compressed log
   the batch, up to `flush_interval` seconds of records below WARNING, or a WARNING and the records before
-  it; in a plain (uncompressed) binary log, from 6.48, the record. Each failed write prints a logging error
-  on stderr, at exit too. A partial write is cut back, so the file stays readable and the next record
-  starts a line of its own, and once space is freed later records are written as usual. 6.43 kept gzip and
+  it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each failed
+  write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
+  readable and the next record starts a line of its own, and once space is freed later records are
+  written as usual. 6.43 kept gzip and
   zstd data in the open stream, which then often could not be read past that point; it dropped xz and bz2
   batches as now, and said nothing when that happened at exit. A plain log up to 6.47 kept the first 4 KiB
-  of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room; a
-  text-mode plain log (`binary_mode=False`) still does in 6.48.
+  of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room, and
+  a text-mode one (`binary_mode=False`) up to 6.48.
 - Why: keeping failed writes takes memory without bound while the disk stays full, plus retry logic. A
-  plain log is written unbuffered from 6.48, so that a signal handler's record is not lost in normal
-  running; keeping records through a full disk would need that buffer again.
+  plain log is written unbuffered (text mode from 6.49), so that a signal handler's record is not lost
+  in normal running; keeping records through a full disk would need that buffer again.
 - Revisit when: someone needs records kept through a full disk.
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)", whose question named the dropped
   batch, and "One per failure (Recommended)" for the reports. Plain logs: 2026-11-30, the user chose
@@ -117,32 +118,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
 
-### A signal handler that logs to a text-mode plain log can lose its record while the main thread writes
-- Kind: deferred (6.49)
-- What the operator sees: with `binary_mode=False`, a plain (uncompressed) log, a signal handler that logs, and a
-  signal that lands while the main thread is inside a write of the log file: the handler's record is not written,
-  and a logging traceback (`RuntimeError: reentrant call inside <_io.BufferedWriter>`) goes to stderr. A binary
-  plain log, the default, is written unbuffered since 6.48 and does not lose it (0 lost in the stress that lost 21
-  to 22 records on 6.47); compressed logs do not lose it either.
-- Why: a text log is a `TextIOWrapper` over a buffered writer, which cannot be opened unbuffered; 6.48 fixed the
-  default, binary, path first.
-- Plan (6.49): open a text-mode plain log unbuffered too and encode each line in `emit()` (the log's encoding,
-  strict errors as now, `\n` turned into `os.linesep` as the text layer does), so both modes take the one write
-  path (the cut of a short write included, 6.48); check `\r\n` on Windows and the strict-encoding error a text
-  log gives now.
-- Revisit when: 6.49.
-- Noted: 2026-11-24, the 6.48 build; a deferral, not asked.
-
-### A signal handler's midnight switch scans the log folder inside the code it interrupted
-- Kind: deferred (6.49)
-- What the operator sees: when a signal handler logs the first record after midnight on a day with a folder
-  to compress or delete, and the code it interrupted was writing to stdout, the folder scan's "Compressing log
-  dir" line fails: `[ERROR] Failed to scan ... for old logs: reentrant call inside <_io.BufferedWriter>` on
-  stderr, and that day's cleanup waits for the next midnight. 6.47 the same.
-- Why: the switch scans the folder before it starts the cleanup thread, a shape left from the process pool
-  that thread replaced.
-- Plan (6.49): the cleanup thread does the scan too, so a record only starts the thread; tests wait for the
-  cleanup a start begins. Tried on 6.48: the stdout case then cleans up, and the scan cannot hang on a lock
-  the interrupted code holds.
-- Revisit when: 6.49.
-- Noted: 2026-11-25, the 6.48 re-review; a deferral, not asked.
+### In binary and compressed logs, an encoding with a byte order mark, an unknown encoding, and `'locale'`
+- Kind: deferred (6.50)
+- What the operator sees: with `binary_mode=True` (the default) or a compressed log, an `encoding` that writes a
+  byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) puts the mark before every record, so a log read back as
+  text has an invisible U+FEFF at the start of each line after the first (`grep '^2026'` finds one line). An
+  `encoding` that is unknown, or `'locale'` (a name only a text file knows), opens an empty log and fails each
+  record with `LookupError` and a logging error. A plain log with `binary_mode=False` has none of this: one
+  mark at a new file's start, `'locale'` the locale's encoding, an unknown name reported at the start. Binary
+  and compressed logs behaved this way in 6.47 and 6.48 too.
+- Why: the line is encoded one record at a time, and the checks that text mode got in 6.49 were not made for
+  the other modes.
+- Plan (6.50): in binary mode strip the mark from each line and write it while the file is empty, as text mode
+  does since 6.49; a compressed log gets its own answer (the mark in the first member only); the constructor
+  checks the encoding and resolves `'locale'` once for all three handlers.
+- Revisit when: 6.50.
+- Noted: 2026-11-25, the 6.49 final review (L1, L3); a deferral, not asked.
