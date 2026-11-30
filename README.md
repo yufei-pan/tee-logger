@@ -51,7 +51,7 @@ So if the process is killed (OOM, `SIGKILL`, segfault), at most the last `flush_
 Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 
 - Each batch is compressed on its own, so frequent flushes make gzip and zstd logs larger: about +40% when one record in ten is `WARNING` or above, three times with `flush_interval=0`. Waiting records are written before each fork (Python 3.7+), which adds a member per fork. xz and bz2 are not affected.
-- A batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr.
+- A record or batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr.
 - `binary_mode=False` does not apply to compressed logs.
 - If the background flusher cannot be started (the process is out of threads), it is not tried again; records then reach disk on `WARNING` and above, on a later record, and at exit.
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
@@ -180,7 +180,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.48 from 6.47
 
-- A signal handler that logs to a plain (uncompressed) log no longer loses its record, with a `reentrant call` traceback, when the signal lands while the main thread writes the log: a binary plain log (the default) is written unbuffered. `binary_mode=False` still can (planned for 6.49).
+- A signal handler that logs to a plain (uncompressed) log no longer loses its record, with a `reentrant call` traceback, when the signal lands while the main thread writes the log: a binary plain log (the default) is written unbuffered. `binary_mode=False` still can (planned for 6.49). On a full disk a record that cannot be written is dropped and reported, as a compressed batch is; 6.47 kept the first few KiB of them until the disk had room.
 - Records logged through the stdlib logger of `programName`, or a child logger of it, switch to the new day's file at midnight, and are written with their caller (`[file:line]`); 6.47 kept them in the previous day's file until a teeLogger method ran, and dropped a record without teeLogger's caller field with a logging error. Nothing to change.
 
 ## Upgrading to 6.47 from 6.46
