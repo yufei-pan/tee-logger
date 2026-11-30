@@ -118,6 +118,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
 
+### A new log file can get its byte order mark twice, or not at all
+- Kind: known limitation
+- What the operator sees: only with an `encoding` that has a byte order mark (`utf-16`, `utf-32`,
+  `utf-8-sig`). Writers that find a new log file empty at the same moment (processes of one program started
+  at once, or crossing midnight together; a signal handler's record during the file's first write) can each
+  write the mark, so a later line starts with an invisible U+FEFF and `grep '^2026'` on the decoded log
+  misses it. No record is lost. Forced with 2 and 8 processes released at once: a tenth to two fifths of new
+  plain files, up to a fifth of gzip ones and a tenth of xz ones, varying with the load. A signal handler's
+  first record after midnight, below WARNING, that comes in the instant a compressed log looks at the new
+  day's file can leave that file with no mark, which Python then reads as `utf-16-le` (or `utf-32-le`), not
+  `utf-16` (forced only; a window of about a microsecond). 6.49's binary and compressed logs put a mark
+  before every record, and its text mode had the two-writer case too.
+- Why: the mark is written where the file is empty, and the look at the file and the write are two steps.
+  Making them one needs a lock across processes that a signal handler could not take; writing the mark when
+  the file is opened ends the missing mark but met 4 to 5 times as many doubled ones in compressed logs.
+- Revisit when: someone needs such logs from programs started together, or finds a day's file without its
+  mark.
+- Approved: chief's decision, 2026-11-30 (C320), not the user's words: a known limitation.
+
 ### An unknown `encoding` means no log file
 - Kind: deferred (6.51)
 - What the operator sees: `teeLogger(encoding='utf-8-bom')` (Python's name is `utf-8-sig`) prints
