@@ -3,6 +3,7 @@ import decimal
 import errno
 import fractions
 import gc
+import io
 import logging
 import os
 import signal
@@ -15,7 +16,7 @@ import pytest
 
 import Tee_Logger
 from Tee_Logger import printWithColor
-from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text, salvage_log_text
+from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text, salvage_log_text, unique_name
 
 
 class InterruptingStream:
@@ -165,6 +166,7 @@ def test_a_short_write_leaves_no_partial_member(tmp_path, backend):
     path = Path(tl.logFileName)
     close_tee_logger(tl)
     assert len(errors) == 1 and "wrote" in str(errors[0][1]), errors
+    assert "the disk may be full" in str(errors[0][1]), errors  # the kernel reports no ENOSPC after the cut
     text = read_log_text(path)  # the whole file decodes
     assert "before the disk filled up" in text and "after space was freed" in text
     assert "lost to the full disk" not in text
@@ -997,7 +999,7 @@ class Clock:  # midnight comes when the test says so; A parks in its switch (6.4
         if who == "A" and where == "_rollover":
             step["a_in"].set()
             step["go_a"].wait(10)
-        if who == "B" and where == "log_with_caller_info" and step["go_b"].is_set():
+        if who == "B" and where == "_switch_day" and step["go_b"].is_set():
             step["b_checked"].set()
         return real_time.time() + sum(later)
 
@@ -1210,3 +1212,282 @@ def test_a_rollover_does_not_wait_for_the_logging_module_lock(tmp_path, monkeypa
     close_tee_logger(tl)
     assert finished, "the rollover waited for logging's module lock"
     assert "after-midnight" in read_log_text(second)
+
+
+def test_a_rollover_does_not_wait_for_strptimes_lock(tmp_path, monkeypatch):
+    # A signal handler that logs the first record after midnight does the switch inside whatever
+    # its thread was doing, a strptime call included. strptime holds a lock that is not
+    # reentrant while it checks the locale and looks up the format, so a folder scan that also
+    # takes it waits for itself: 6.47 hung at the 3 ms days of the stress. Held here by this
+    # thread, the logging one is another: it waits, if the scan takes the lock, until this one
+    # lets go.
+    import _strptime
+
+    lock = getattr(_strptime, "_cache_lock", None)
+    if lock is None:  # pragma: no cover - a Python whose strptime has no such lock
+        pytest.skip("_strptime has no _cache_lock")
+    tl = make_tee_logger(tmp_path)
+    tl.info("before-midnight")
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    with lock:
+        # a few seconds: the switch takes milliseconds when it works, and only a failing run waits this out
+        finished = _log_in_thread(tl, "after-midnight", timeout=5)
+    monkeypatch.undo()
+    second = Path(tl.logFileName)
+    close_tee_logger(tl)
+    assert finished, "the rollover waited for strptime's lock"
+    assert "after-midnight" in read_log_text(second)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
+def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp_path, monkeypatch):
+    # 6.47 wrote a plain binary log through a BufferedWriter: a signal handler that logged while
+    # the main thread was inside its write met "reentrant call", and its record was lost. The
+    # signal is sent from inside the file's raw write, the window the real one lands in.
+    real_fdopen = os.fdopen
+    armed, sent = [], []
+
+    class SignalingFileIO(io.FileIO):
+        def write(self, data):
+            if armed and not sent:
+                sent.append(True)
+                os.kill(os.getpid(), signal.SIGUSR1)  # the handler runs before this write returns
+            return super().write(data)
+
+    def fdopen(fd, mode="r", buffering=-1, **kwargs):
+        if "b" not in mode:
+            return real_fdopen(fd, mode, buffering, **kwargs)
+        raw = SignalingFileIO(fd, "w")  # the fd is already O_APPEND; "w" on an fd truncates nothing
+        return raw if buffering == 0 else io.BufferedWriter(raw)
+
+    errors = io.StringIO()
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    tl = make_tee_logger(tmp_path)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    path = tl.logFileName
+    old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.info("from-signal-handler"))
+    armed.append(True)
+    try:
+        tl.info("main-thread")
+    finally:
+        signal.signal(signal.SIGUSR1, old)
+    close_tee_logger(tl)
+    text = read_log_text(path)
+    assert sent
+    assert not errors.getvalue(), errors.getvalue()
+    for msg in ("main-thread", "from-signal-handler"):
+        assert text.count(msg) == 1, text
+    assert sorted(line.rsplit("] ", 1)[1] for line in text.splitlines()[1:]) == ["from-signal-handler", "main-thread"], text
+
+
+class ShortWrites:
+    """Wraps a plain log's file; each write puts only its first ``size`` bytes on disk, as write() does when the disk fills up partway through."""
+
+    def __init__(self, real, size=5, interrupt=None):
+        self.real = real
+        self.size = size
+        self.interrupt = interrupt  # run once, right after the first write: where a signal handler could run
+
+    def write(self, data):
+        written = self.real.write(data[: self.size])
+        interrupt, self.interrupt = self.interrupt, None
+        if interrupt is not None:
+            interrupt()
+        return written
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def _record_messages(text):
+    """The message of each line after the Starting line; a line that is not one whole record fails."""
+    import re
+
+    lines = text.splitlines()[1:]
+    found = [re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\w+\s*\] \[[^\]]*\] (.*)", line) for line in lines]
+    assert all(found), lines
+    return [match.group(1) for match in found]
+
+
+def test_a_plain_log_cuts_back_a_short_write(tmp_path):
+    # unbuffered, a write can take fewer bytes than it is given (a full disk): the partial line
+    # is cut back, so the next record does not start in the middle of it (6.48 first wrote the
+    # rest, which a full disk refuses, and the next record was glued to the half line)
+    tl = make_tee_logger(tmp_path)
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    errors = _record_errors(handler)
+    tl.info("before the disk filled up")
+    real = handler.stream
+    handler.stream = ShortWrites(real)
+    tl.info("lost to the full disk")
+    handler.stream = real
+    tl.info("after space was freed")
+    close_tee_logger(tl)
+    assert len(errors) == 1 and "wrote 5 of" in str(errors[0][1]), errors
+    assert "the disk may be full" in str(errors[0][1]), errors  # the kernel reports no ENOSPC after the cut
+    assert _record_messages(read_log_text(tl.logFileName)) == ["before the disk filled up", "after space was freed"]
+
+
+def test_a_short_write_is_cut_in_the_file_it_went_to_not_the_new_days(tmp_path, monkeypatch):
+    # a signal handler that logs the first record after midnight switches the handler to the new
+    # day's file inside the write; the cut must then not trim the new file by the bytes of the old one
+    tl = make_tee_logger(tmp_path)
+    (handler,) = [h for h in tl.logger.handlers if isinstance(h, logging.FileHandler)]
+    errors = _record_errors(handler)
+    tl.info("before-midnight")
+    first = Path(tl.logFileName)
+    later = time.time() + 2 * 86400
+
+    def after_midnight():
+        monkeypatch.setattr(time, "time", lambda: later)
+        tl.info("after-midnight")
+
+    real = handler.stream
+    handler.stream = ShortWrites(real, interrupt=after_midnight)
+    tl.info("during-write")
+    tl.info("next-record")
+    monkeypatch.undo()
+    second = Path(tl.logFileName)
+    close_tee_logger(tl)
+    assert second != first
+    assert errors  # the interrupted record is reported lost
+    text = read_log_text(second)
+    assert "Continued from" in text.splitlines()[0]  # _record_messages skips a file's first line
+    assert _record_messages(text) == ["after-midnight", "next-record"]  # every line whole
+    assert "before-midnight" in read_log_text(first)
+
+
+_FSIZE_SCRIPT = """
+import os, resource, signal, sys
+sys.path[:0] = [SRC, TESTS]
+from log_utils import close_tee_logger, make_tee_logger
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # a write past the limit then fails instead of killing us
+tl = make_tee_logger(ROOT)
+tl.info("before")
+size = os.path.getsize(tl.logFileName)
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (size + 40, hard))  # the next record gets 40 bytes of its 100+
+tl.info("x" * 100)
+tl.info("y" * 100)
+resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+tl.info("after")
+close_tee_logger(tl)
+sys.stdout.write(open(tl.logFileName, encoding="utf-8").read())
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a write past RLIMIT_FSIZE is short on Linux")
+def test_a_real_short_write_leaves_whole_lines(tmp_path):
+    # the kernel's own short write, on a regular file: a size limit stops a write partway. Run
+    # apart, as the limit applies to the whole process.
+    import re
+    import subprocess
+
+    tests = Path(__file__).resolve().parent
+    script = tmp_path / "fsize.py"
+    script.write_text(
+        f"SRC, TESTS, ROOT = {str(tests.parent / 'src')!r}, {str(tests)!r}, {str(tmp_path)!r}\n" + _FSIZE_SCRIPT,
+        encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode()
+    # one logging error per record, each saying what the cause may be (the kernel reports no ENOSPC
+    # after the cut); a traceback quotes the source line of the raise too, so match the error's own line
+    errors = re.findall(r"^OSError: wrote 40 of \d+ bytes \(the disk may be full\)$", proc.stderr.decode(), re.M)
+    assert len(errors) == 2, proc.stderr.decode()
+    assert _record_messages(proc.stdout.decode()) == ["before", "after"], proc.stdout.decode()
+
+
+@pytest.mark.parametrize("child", ["", ".worker"])
+def test_a_record_through_the_stdlib_logger_switches_to_the_new_days_file(tmp_path, monkeypatch, child):
+    # 6.47 checked the day only in teeLogger's own calls: a program that logged through the
+    # stdlib logger (programName or a child of it) kept writing yesterday's file
+    tl = make_tee_logger(tmp_path)
+    first = tl.logFileName
+    tl.info("before-midnight")
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    logging.getLogger(tl.name + child).warning("after-midnight", extra={"callerFileLocation": "x"})
+    monkeypatch.undo()
+    second = tl.logFileName
+    close_tee_logger(tl)
+    assert second != first
+    assert "after-midnight" not in read_log_text(first)
+    text = read_log_text(second)
+    assert text.count("after-midnight") == 1 and text.count("Continued from") == 1, text
+
+
+@pytest.mark.parametrize("how", ["teeLogger", "stdlib"])
+def test_the_continued_from_line_names_this_module_as_its_caller(tmp_path, monkeypatch, how):
+    # the line is the module's own, whichever record made the switch: 6.47 gave it the caller of
+    # the teeLogger call that switched
+    import re
+
+    tl = make_tee_logger(tmp_path)
+    later = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    if how == "teeLogger":
+        tl.info("after-midnight")
+    else:
+        logging.getLogger(tl.name + ".worker").info("after-midnight")
+    monkeypatch.undo()
+    second = tl.logFileName
+    close_tee_logger(tl)
+    (line,) = [l for l in read_log_text(second).splitlines() if "Continued from" in l]
+    assert re.search(r"\[Tee_Logger:\d+ *\] Continued from", line), line
+
+
+def test_the_continued_from_line_carries_its_caller_for_a_handler_attached_before_ours(tmp_path, monkeypatch):
+    # the log file handler's filter fills the caller field of a stdlib record, and a handler added to
+    # the logger before ours runs ahead of it: the line brings the field itself, as every record of ours does
+    import re
+
+    name = unique_name()
+    early = logging.StreamHandler(io.StringIO())
+    early.setFormatter(logging.Formatter("[%(callerFileLocation)s] %(message)s"))
+    errors = _record_errors(early)
+    logging.getLogger(name).addHandler(early)
+    try:
+        tl = make_tee_logger(tmp_path, program_name=name)
+        later = time.time() + 2 * 86400
+        monkeypatch.setattr(time, "time", lambda: later)
+        tl.info("after-midnight")
+        monkeypatch.undo()
+        close_tee_logger(tl)
+    finally:
+        logging.getLogger(name).removeHandler(early)
+    assert not errors, errors
+    (line,) = [l for l in early.stream.getvalue().splitlines() if "Continued from" in l]
+    assert re.fullmatch(r"\[Tee_Logger:\d+ *\] Continued from .*", line), line
+
+
+def test_a_record_through_the_stdlib_logger_is_written_with_its_caller(tmp_path):
+    # 6.47's format needed teeLogger's own caller field: a stdlib record without it was dropped
+    # with a logging error
+    tl = make_tee_logger(tmp_path)
+    logging.getLogger(tl.name + ".worker").warning("from-the-stdlib-logger")
+    close_tee_logger(tl)
+    (line,) = [l for l in read_log_text(tl.logFileName).splitlines() if "from-the-stdlib-logger" in l]
+    assert "[test_thread_safety" in line or "[TestTS" in line, line
+
+
+def test_a_stdlib_record_is_written_with_its_caller_on_the_stderr_fallback(tmp_path, monkeypatch, capsys):
+    # no log file at all, so the records go to stderr: a stdlib record without teeLogger's caller
+    # field was still dropped there (the format needs the field)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(blocker / "tmp"))
+    tl = make_tee_logger(tmp_path, systemLogFileDir=str(blocker / "logs"))
+    monkeypatch.undo()
+    (handler,) = tl.logger.handlers
+    assert not isinstance(handler, logging.FileHandler)
+    capsys.readouterr()
+    logging.getLogger(tl.name + ".worker").warning("from-the-stdlib-logger")
+    err = capsys.readouterr().err
+    close_tee_logger(tl)
+    assert "Logging error" not in err, err
+    (line,) = [l for l in err.splitlines() if "from-the-stdlib-logger" in l]
+    assert "[test_thread_safety" in line or "[TestTS" in line, line

@@ -43,7 +43,7 @@ import threading
 import time
 import weakref
 
-version = '6.47'
+version = '6.48'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -359,8 +359,9 @@ def getCallerInfo(i=-1):
 # A log folder or archive is "in progress" for this long before another process may take it over
 _STALE_SECONDS = 24 * 3600
 # Entries cleanup manages under {programName}_log/: day-folders, their archives, and the
-# claims compress_folder leaves while it works (see compress_folder)
-_LOG_DIR_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(\.tar\.xz|\.compressing-\d+|\.deleting-\d+)?$')
+# claims compress_folder leaves while it works (see compress_folder). ASCII digits only: \d would
+# match any Unicode digit, int() reads those too, and a folder named so would be dated and deleted
+_LOG_DIR_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(\.tar\.xz|\.compressing-\d+|\.deleting-\d+)?$', re.ASCII)
 
 def _log_dir_date_key(dirName):
     """Extract ``YYYY-MM-DD`` key from a log directory name.
@@ -611,14 +612,17 @@ class _LogFileHandler(logging.FileHandler):
     """A teeLogger log file: opened without following symlinks, and switched at midnight."""
 
     def _open(self):
-        return _open_append_nofollow(self.baseFilename, self.mode, self.encoding)
+        # a binary log unbuffered (a text one keeps its buffered writer): a signal handler that
+        # logs while this thread is inside a write met BufferedWriter's "reentrant call" and
+        # lost its record; a raw write has no such check, and emit() cuts back a short one
+        return _open_append_nofollow(self.baseFilename, self.mode, self.encoding, buffering=0)
 
     def switch_to(self, filename, report):
         """Write to ``filename`` from now on; what was logged before goes to the old file.
 
         It holds the handler lock, which every record takes, so each record lands
-        in one file or the other. A plain log's buffered write that fails, or a close
-        that fails, goes to ``report``.
+        in one file or the other. A failed flush (the buffered writes of a text-mode plain
+        log) or a failed close goes to ``report``.
         """
         self.acquire()
         try:
@@ -813,7 +817,8 @@ class _CompressedFileHandler(_LogFileHandler):
                     # a full disk: cut the partial member, which would hide everything
                     # appended after it from the decompressors
                     os.ftruncate(self.stream.fileno(), self.stream.tell() - written)
-                    raise OSError(f'wrote {written} of {len(data)} bytes')
+                    # after the cut the kernel reports no ENOSPC, so the message says the cause
+                    raise OSError(f'wrote {written} of {len(data)} bytes (the disk may be full)')
             except Exception:
                 # Reported here rather than raised: logging.shutdown ignores what flush()
                 # raises, and the report must not stop the flusher (a closed stderr).
@@ -1006,7 +1011,14 @@ class teeLogger:
                 # formatted before the stream is looked up: a record whose __str__ logs the
                 # first record after midnight switches this handler to the new day's file
                 line = _format_for_stream(self, record)
-                self.stream.write(line)  # one write per record (issue 35046)
+                stream = self.stream  # a signal handler's midnight switch may replace it during the write
+                written = stream.write(line)  # one write per record (issue 35046)
+                if written < len(line):
+                    # an unbuffered write can be short (a full disk): cut the partial line, so
+                    # the next record does not start in the middle of it; in the file written to
+                    os.ftruncate(stream.fileno(), stream.tell() - written)
+                    # after the cut the kernel reports no ENOSPC, so the message says the cause
+                    raise OSError(f'wrote {written} of {len(line)} bytes (the disk may be full)')
                 self.flush()
             except RecursionError:  # See issue 36272
                 raise
@@ -1073,6 +1085,7 @@ class teeLogger:
                 handler.setFormatter(logging.Formatter(
                     '%(asctime)s [%(levelname)s] [%(callerFileLocation)s] %(message)s',
                 ))
+                handler.addFilter(self._switch_day)  # no day to switch here; it fills the caller field
                 self._add_handler(handler)
         self.info(f'>>>>>>>>>>>>>>>>>>>Starting {programName} at {self.currentDateTime}<<<<<<<<<<<<<<<<<')
         self._start_background_cleanup()
@@ -1117,6 +1130,9 @@ class teeLogger:
         handler.setFormatter(logging.Formatter(
             '%(asctime)s [%(levelname)-8s] [%(callerFileLocation)s] %(message)s',
         ))
+        # every record checks the day: teeLogger's own calls and the stdlib logger's alike
+        # (``programName`` or a child of it); filters run before handle() takes the lock
+        handler.addFilter(self._switch_day)
         self._add_handler(handler)
         self._link_latest_log()
         if not self.suppressPrintout:
@@ -1144,6 +1160,16 @@ class teeLogger:
             stale = base + suffix
             if stale != latest and os.path.islink(stale):
                 _remove_quietly(stale)
+
+    def _switch_day(self, record):
+        """The log file handler's filter: switch to the new day's file once midnight passed,
+        and give a record from the stdlib logger the caller field the log line shows."""
+        if time.time() >= self._next_rollover:
+            self._rollover()
+        if not hasattr(record, 'callerFileLocation'):  # 6.47 dropped such a record with a logging error
+            record.callerFileLocation = abbreviate_filename(record.filename, record.lineno,
+                                                            target_length=self.fileDescriptorLength)
+        return True
 
     def _rollover(self):
         """Switch to a new day's log folder and file once local midnight has passed.
@@ -1176,7 +1202,9 @@ class teeLogger:
                 self._diagnose(f'Failed to roll over to a new day log ({e}), still writing {self.logFileName}')
                 return
         self._link_latest_log()
-        self.info(f'Continued from {previous[2]}')
+        # this module is its caller, as for any record of ours: the field comes with the record, not from
+        # the log file handler's filter, which a handler attached to the logger before ours runs ahead of
+        self.log_with_caller_info('info', f'Continued from {previous[2]}', callerStackDepth=2)
         self._start_background_cleanup()
 
     def _plan_cleanup(self):
@@ -1199,7 +1227,10 @@ class teeLogger:
             try:
                 if kind.startswith(('.compressing-', '.deleting-')) and now - os.path.getmtime(currentPath) < _STALE_SECONDS:
                     continue  # another process is working on it right now
-                age = now - datetime.datetime.strptime(day, '%Y-%m-%d').timestamp()
+                # not strptime, which takes a module lock to check the locale and find the format's regex: a
+                # signal handler that logs the first record after midnight runs this scan inside a strptime
+                # call of the thread it interrupted, and would wait for that lock forever
+                age = now - datetime.datetime(*map(int, day.split('-'))).timestamp()
             except (OSError, ValueError) as e:  # ValueError: not a real date, e.g. 2020-13-45
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
                 continue
@@ -1255,8 +1286,6 @@ class teeLogger:
         """
         if self.noLog:
             return
-        if time.time() >= self._next_rollover:
-            self._rollover()
         if callerStackDepth is ...:
             callerStackDepth = self.callerStackDepth
         filename, lineno = getCallerInfo(i=callerStackDepth)
