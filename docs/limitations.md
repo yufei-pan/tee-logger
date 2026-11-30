@@ -21,19 +21,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)". The fork part: 2026-10-28, the user
   chose "Add it to the entry (Recommended)".
 
-### A compressed batch that cannot be written is lost
+### A record or batch that cannot be written is lost
 - Kind: known limitation
-- What the operator sees: when the write of a compressed batch fails (a full disk), its records are
-  dropped: up to `flush_interval` seconds of records below WARNING, or a WARNING and the records before it.
-  Each failed write prints a logging traceback on stderr, at exit too. A partial write is cut back, so the
-  file stays readable, and once space is freed later records are written as usual. 6.43 kept gzip and zstd
-  data in the open stream, which then often could not be read past that point; it dropped xz and bz2
-  batches as now, and said nothing when that happened at exit.
-- Why: keeping failed batches takes memory without bound while the disk stays full, plus retry logic; an
-  uncompressed log loses the same records.
+- What the operator sees: when a write fails (a full disk), what it held is dropped: in a compressed log
+  the batch, up to `flush_interval` seconds of records below WARNING, or a WARNING and the records before
+  it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each failed
+  write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
+  readable and the next record starts a line of its own, and once space is freed later records are
+  written as usual. 6.43 kept gzip and
+  zstd data in the open stream, which then often could not be read past that point; it dropped xz and bz2
+  batches as now, and said nothing when that happened at exit. A plain log up to 6.47 kept the first 4 KiB
+  of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room, and
+  a text-mode one (`binary_mode=False`) up to 6.48.
+- Why: keeping failed writes takes memory without bound while the disk stays full, plus retry logic. A
+  plain log is written unbuffered (text mode from 6.49), so that a signal handler's record is not lost
+  in normal running; keeping records through a full disk would need that buffer again.
 - Revisit when: someone needs records kept through a full disk.
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)", whose question named the dropped
-  batch, and "One per failure (Recommended)" for the reports.
+  batch, and "One per failure (Recommended)" for the reports. Plain logs: 2026-11-30, the user chose
+  "Whole or absent (Recommended)": "A record that cannot be written is dropped with an error on stderr;
+  the approved entry for compressed logs is widened to plain logs."
 
 ### binary_mode=False does not apply to compressed logs
 - Kind: known limitation
@@ -110,3 +117,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 3.6 support ends, and the pid check can go.
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
   the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
+
+### A new log file can get its byte order mark twice, or not at all
+- Kind: known limitation
+- What the operator sees: only with an `encoding` that has a byte order mark (`utf-16`, `utf-32`,
+  `utf-8-sig`). Writers that find a new log file empty at the same moment (processes of one program started
+  at once, or crossing midnight together; a signal handler's record during the file's first write) can each
+  write the mark, so a later line starts with an invisible U+FEFF and `grep '^2026'` on the decoded log
+  misses it. No record is lost. Forced with 2 and 8 processes released at once: a tenth to two fifths of new
+  plain files, up to a fifth of gzip ones and a tenth of xz ones, varying with the load. A signal handler's
+  first record after midnight, below WARNING, that comes in the instant a compressed log looks at the new
+  day's file can leave that file with no mark, which Python then reads as `utf-16-le` (or `utf-32-le`), not
+  `utf-16` (forced only; a window of about a microsecond). 6.49's binary and compressed logs put a mark
+  before every record, and its text mode had the two-writer case too.
+- Why: the mark is written where the file is empty, and the look at the file and the write are two steps.
+  Making them one needs a lock across processes that a signal handler could not take; writing the mark when
+  the file is opened ends the missing mark but met 4 to 5 times as many doubled ones in compressed logs.
+- Revisit when: someone needs such logs from programs started together, or finds a day's file without its
+  mark.
+- Approved: chief's decision, 2026-11-30 (C320), not the user's words: a known limitation.
+
