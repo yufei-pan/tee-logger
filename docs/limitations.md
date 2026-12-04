@@ -81,16 +81,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: only while a disk is full and several processes write the same log very fast.
   A write that comes up short is cut back by what it wrote. If another process writes the same log in the
   instant between the short write and the cut (room freed on the disk just then), the cut can take the
-  other's bytes. A child forked after Tee_Logger was imported (a fork-started multiprocessing worker too)
-  shares its parent's open file and its offset, so the cut takes the end of the other's member (or line)
-  and leaves part of this one: a compressed log cannot be read past that point, and a plain log gets part
-  of this line followed by the other's line cut short. Two processes that open the same log on their own
-  (two runs of one program, the same day) can lose the other's whole member or line, with no error for
-  it; and two cuts in turn can leave NUL bytes in the file, where a compressed log's readers stop.
-  Measured on a full 64 MB tmpfs with 3 processes: at about 900 records a second per process, no damage
-  and 1 record lost with no error in 400,000 short writes; at about 5,000 a second, a forked writer's gzip
-  log unreadable and 76 damaged plain lines. A compressed log at the default `flush_interval` writes
-  about a member every 30 s per process. 6.52 and 6.53 have the same cut.
+  other's bytes. A child forked after its parent opened the log (a fork-started multiprocessing worker
+  too) shares its parent's open file and its offset, so the cut takes the end of the other's member (or
+  line) and leaves part of this one: a compressed log cannot be read past that point, and a plain log gets
+  part of this line followed by the other's line cut short. Two processes that open the same log on their
+  own (two runs of one program, the same day) can lose the other's whole member or line, with no error
+  for it; and two cuts in turn can leave NUL bytes in the file, where `zcat` can stop.
+  Measured on a full 64 MB tmpfs with 3 processes, the gzip logs written a member per record
+  (`flush_interval=0`): at about 900 records a second per process, no damage and 1 record lost with no
+  error in 400,000 short writes; at about 5,000 a second, a forked writer's gzip log unreadable past the
+  point, 76 damaged plain lines, and 75 to 175 records lost with no error. At the default
+  `flush_interval`, a compressed log writes a member every 30 s or each 1 MiB of records per process, and
+  one per WARNING or higher in a forked child or a multiprocessing worker. Compressed logs have had this
+  cut since 6.44, plain logs since 6.48 (text mode since 6.49).
 - Why: the cut is needed (without it a partial member stops every reader, with one writer too), and no
   cut without a lock was safe: cutting back to the size seen before the write, or a forked child's own
   open of the file, each damaged or lost records in forced runs. Only an exclusive `lockf` across each
