@@ -1247,7 +1247,8 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
     # layer): a signal handler that logged while the main thread was inside its write met
     # "reentrant call", and its record was lost. The signal is sent from inside the file's raw
     # write, the window the real one lands in.
-    real_fdopen = os.fdopen
+    import types
+
     armed, sent = [], []
 
     class SignalingFileIO(io.FileIO):
@@ -1257,7 +1258,7 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
                 os.kill(os.getpid(), signal.SIGUSR1)  # the handler runs before this write returns
             return super().write(data)
 
-    def fdopen(fd, mode="r", buffering=-1, encoding=None, **kwargs):
+    def open_(fd, mode="r", buffering=-1, encoding=None, **kwargs):
         raw = SignalingFileIO(fd, "w")  # the fd is already O_APPEND; "w" on an fd truncates nothing
         if "b" not in mode:  # a text layer, as 6.48 opened a text-mode log
             return io.TextIOWrapper(io.BufferedWriter(raw), encoding=encoding)
@@ -1266,9 +1267,9 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
     errors = io.StringIO()
     monkeypatch.setattr(logging, "raiseExceptions", True)
     monkeypatch.setattr(sys, "stderr", errors)
-    monkeypatch.setattr(os, "fdopen", fdopen)
+    monkeypatch.setattr(Tee_Logger, "io", types.SimpleNamespace(open=open_))  # (the module's io.open opens the log)
     tl = make_tee_logger(tmp_path, binary_mode=binary_mode)
-    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    monkeypatch.setattr(Tee_Logger, "io", io)
     path = tl.logFileName
     old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.info("from-signal-handler"))
     armed.append(True)

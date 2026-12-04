@@ -33,6 +33,7 @@ import base64
 import math
 import functools
 import importlib
+import io
 import shutil
 import stat
 import tarfile
@@ -43,7 +44,7 @@ import threading
 import time
 import weakref
 
-version = '6.51'
+version = '6.52'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -563,7 +564,10 @@ def _open_append_nofollow(path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path} is not a regular file')
-        return os.fdopen(fd, 'ab', 0)
+        # io.open through this module's own name, as os.fdopen does after an `import io`: a record logged from
+        # a __del__ while the interpreter exits (after logging.shutdown closed the file) reopens it, and by
+        # then an import fails ("import of io halted") and the builtin open() is gone (Python 3.11)
+        return io.open(fd, 'ab', 0)
     except BaseException:
         os.close(fd)
         raise
@@ -1238,7 +1242,10 @@ class teeLogger:
     def _switch_day(self, record):
         """The log file handler's filter: switch to the new day's file once midnight passed,
         and give a record from the stdlib logger the caller field the log line shows."""
-        if time.time() >= self._next_rollover:
+        # Not while the interpreter exits (a __del__'s record): the switch imports (time, from datetime), which
+        # fails by then, and the cleanup thread it starts is refused (3.12+) or waited for forever (3.8 to 3.11).
+        # The record goes to the file of the day it is in; the next start begins the new day's.
+        if time.time() >= self._next_rollover and not sys.is_finalizing():
             self._rollover()
         if not hasattr(record, 'callerFileLocation'):  # 6.47 dropped such a record with a logging error
             record.callerFileLocation = abbreviate_filename(record.filename, record.lineno,
