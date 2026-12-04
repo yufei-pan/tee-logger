@@ -242,6 +242,40 @@ def test_every_warning_a_forked_child_logs_is_written_at_once(tmp_path, made):
     assert waited  # the child's writes leave the parent's interval as it was
 
 
+@pytest.mark.skipif(not hasattr(os, "fork") or sys.version_info < (3, 7),
+                    reason="needs os.fork, and at-fork hooks (3.6 tells a child by its pid alone)")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with a flusher thread running
+def test_a_forked_child_handed_the_importers_pid_is_still_a_child(tmp_path, monkeypatch):
+    # once the pids wrap, a child of a daemonized program can get the pid of the process that imported
+    # Tee_Logger (its launcher, gone by then); the at-fork hook marks the child, so it still writes each
+    # warning at once (6.52 told a child by its pid alone, took that one for the importer, and kept 1 of 2).
+    # The exit code (3 without the hook) is what pins the hook: patching getpid in the parent also leaves the
+    # child's handler holding the child's own pid, so its copy of the parent's flusher is not alive in the child,
+    # and that alone makes emit write both warnings at once, whatever the hook does.
+    importer = Tee_Logger._IMPORT_PID
+    assert importer == os.getpid()  # this process imported Tee_Logger, and made the handler below
+    tl = make_tee_logger(tmp_path, program_name="wrap", in_place_compression="gzip", flush_interval=3600)
+    path = Path(tl.logFileName)
+    # true here; in the child it answers the importer's pid from the child's first instruction, as after a wrap
+    monkeypatch.setattr(os, "getpid", lambda: importer)
+    pid = os.fork()
+    if pid == 0:  # the child: never return into pytest
+        code = 1
+        try:
+            tl.warning("the child's first warning")
+            tl.warning("the child's second warning")
+            code = 0 if Tee_Logger._may_end_without_exit_hooks(importer) else 3
+        finally:
+            os._exit(code)  # no flush at exit: only the writes made at once keep them
+    monkeypatch.undo()
+    _pid, status = os.waitpid(pid, 0)
+    text = read_log_text(path)
+    close_tee_logger(tl)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+    assert "the child's first warning" in text and "the child's second warning" in text, text
+    assert not Tee_Logger._may_end_without_exit_hooks(os.getpid())  # the hook runs in the child only
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with the flusher thread running
 def test_records_buffered_before_a_fork_are_written_once(tmp_path):
@@ -1014,7 +1048,7 @@ def test_a_flusher_whose_start_an_exception_cut_still_times_the_warnings(tmp_pat
         logger.info("starts the flusher")
     monkeypatch.undo()
     try:
-        assert _wait_for(lambda: not handler._no_flusher), "the running flusher left the flag set"
+        assert handler._flusher.is_alive(), "the flusher whose start was cut is not running"
         logger.error("error 1")  # written at once
         logger.error("error 2")  # waits for the flusher
         text = read_log_text(path)
@@ -1022,6 +1056,108 @@ def test_a_flusher_whose_start_an_exception_cut_still_times_the_warnings(tmp_pat
         handler.close()
     assert "starts the flusher" in text and "error 1" in text and "error 2" not in text, text
     assert "error 2" in read_log_text(path)  # close writes it
+
+
+def test_a_flusher_start_cut_before_its_thread_was_made_is_tried_again(tmp_path, monkeypatch):
+    # a Ctrl-C inside threading.Thread(...) leaves no thread, so the next record that waits starts the flusher,
+    # and the flusher writes a WARNING that waits (6.52 kept no flusher then: the warning waited for a later
+    # record or the close). 5 s, as in the timer tests above: only a stall that long between error 1 and the
+    # look after error 2 could let the timer write error 2 first.
+    real_init = threading.Thread.__init__
+
+    def init(thread, *args, **kwargs):
+        real_init(thread, *args, **kwargs)
+        if thread.name == "teeLogger-flush":
+            raise KeyboardInterrupt  # as a signal handler's, before the constructor returns
+
+    path = tmp_path / "cut.log.gz"
+    handler = Tee_Logger._CompressedFileHandler(str(path), "gzip", flush_interval=5)
+    logger = logging.Logger("cut-init")
+    logger.addHandler(handler)
+    monkeypatch.setattr(threading.Thread, "__init__", init)
+    with pytest.raises(KeyboardInterrupt):
+        logger.info("tries the start")
+    monkeypatch.undo()
+    try:
+        logger.info("starts the flusher")
+        logger.error("error 1")  # written at once
+        logger.error("error 2")  # waits for the flusher
+        waited = "error 2" not in read_log_text(path)
+        # due about 5 s after error 1, and 10 s more for a loaded runner
+        timed = _wait_for(lambda: "error 2" in read_log_text(path), timeout=15)
+    finally:
+        handler.close()
+    assert waited and timed, read_log_text(path)
+    assert "tries the start" in read_log_text(path)
+
+
+@pytest.mark.parametrize("inside", ["Event", "Thread"])
+def test_a_record_logged_inside_the_flusher_start_leaves_one_flusher(tmp_path, monkeypatch, inside):
+    # a signal handler's record that waits, logged while the first record that waits makes the flusher's stop
+    # event or thread, finds no flusher yet and starts one: the record it interrupted starts none after it.
+    # 6.52 started a second one from inside threading.Event(), which close() did not stop.
+    cls = getattr(threading, inside)
+    real_init = cls.__init__
+    fired = []
+
+    def init(obj, *args, **kwargs):
+        real_init(obj, *args, **kwargs)
+        if not fired and (inside == "Event" or obj.name == "teeLogger-flush"):
+            fired.append(obj)
+            logger.info("logged inside the start")  # waits, as a handler's INFO line would
+
+    handler = Tee_Logger._CompressedFileHandler(str(tmp_path / "nested.log.gz"), "gzip", flush_interval=60)
+    logger = logging.Logger("nested-start")
+    logger.addHandler(handler)
+    before = set(threading.enumerate())
+    monkeypatch.setattr(cls, "__init__", init)
+    logger.info("the first record that waits")
+    monkeypatch.undo()
+    flushers = [t for t in threading.enumerate() if t not in before and t.name == "teeLogger-flush"]
+    handler.close()
+    assert fired and len(flushers) == 1, flushers
+    flushers[0].join(5)
+    assert not flushers[0].is_alive()  # close() stopped it
+
+
+_NPROC_SCRIPT = """
+import os, resource, sys, threading
+sys.path[:0] = [SRC, TESTS]
+from log_utils import make_tee_logger
+
+resource.setrlimit(resource.RLIMIT_NPROC, (1, resource.getrlimit(resource.RLIMIT_NPROC)[1]))
+try:
+    threading.Thread(target=lambda: None).start()
+except RuntimeError:  # can't start new thread: the case under test
+    pass
+else:
+    os._exit(5)  # the limit does not stop threads here: root, or a system that counts processes only
+tl = make_tee_logger(ROOT, programName="nproc", in_place_compression="gzip", flush_interval=3600)
+for i in range(3):
+    tl.error("error %d" % i)
+sys.stderr.flush()
+os._exit(0)  # no exit hook: only the writes made at once keep the errors
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="RLIMIT_NPROC is a Unix limit")
+def test_a_logger_whose_flusher_cannot_start_keeps_every_error_of_an_os_exit(tmp_path):
+    # a process out of threads: no timer writes what waits, so each WARNING is written at once, as in 6.51.
+    # teeLogger's "Starting" line is the record that tries the start, so the first error already finds it
+    # failed. Run apart, as the limit applies to the whole process.
+    import subprocess
+
+    tests = Path(__file__).resolve().parent
+    script = tmp_path / "nproc.py"
+    script.write_text(f"SRC, TESTS, ROOT = {str(tests.parent / 'src')!r}, {str(tests)!r}, {str(tmp_path)!r}\n"
+                      + _NPROC_SCRIPT, encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if proc.returncode == 5:
+        pytest.skip("RLIMIT_NPROC does not stop threads here (root, or not Linux)")
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert proc.stderr.decode().count("can't start new thread") == 1, proc.stderr.decode()  # the one report of the start
+    text = "".join(read_log_text(path) for path in find_log_files(tmp_path / "nproc_log"))
+    assert all(f"error {i}\n" in text for i in range(3)), text
 
 
 @pytest.mark.parametrize("interval, expected", [("30", 30.0), (decimal.Decimal("2"), 2.0), (fractions.Fraction(3, 2), 1.5)])
