@@ -10,7 +10,7 @@ State at 2026-12-04: v6.53 is the latest release (6.52's three deferrals). 6.54 
 ## Open work
 
 ### tee-logger 6.54 (next; 6.53 released 2026-12-04)
-- **On a full disk, a write's cut can damage or remove another process's write** (deferred (6.54) in docs/limitations.md, written with 6.53; 6.52 has the same cut): a forked process shares the open file's offset, so its cut can take the end of the other's member and leave part of its own (forced in a test); two processes with their own opens can lose the other's whole write (read from the code). Plan: an exclusive lock across each write and its cut, measured for cost first. State: not started. From: 6.53's re-review, a deferral, not asked.
+- **On a full disk, a write's cut can damage or remove another process's write** (deferred (6.54) in docs/limitations.md, written with 6.53; 6.52 has the same cut): a forked process shares the open file's offset, so its cut can take the end of the other's member and leave part of its own (forced in a test); two processes with their own opens can lose the other's whole write (read from the code). Plan: an exclusive lock across each write and its cut, measured for cost first. State: design check running (dc654t, 2026-12-04: is the cut needed at all; a lock, a write that cannot come up short, or a cut of only its own bytes, measured). From: 6.53's re-review, a deferral, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
