@@ -16,7 +16,8 @@ import pytest
 
 import Tee_Logger
 from Tee_Logger import printWithColor
-from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text, salvage_log_text, unique_name
+from log_utils import (close_tee_logger, count_members, find_log_files, make_tee_logger, read_log_text, salvage_log_text,
+                       unique_name)
 
 
 class InterruptingStream:
@@ -154,8 +155,9 @@ def _wait_for(condition, timeout=10):
 
 @pytest.mark.parametrize("backend", ["gzip", "xz"])
 def test_a_short_write_leaves_no_partial_member(tmp_path, backend):
-    # half a member would hide everything appended after it from the decompressors
-    tl = make_tee_logger(tmp_path, in_place_compression=backend, flush_interval=3600)
+    # half a member would hide everything appended after it from the decompressors; each record is
+    # written at once (flush_interval=0), so the second is the write the full disk cuts short
+    tl = make_tee_logger(tmp_path, in_place_compression=backend, flush_interval=0)
     handler = _compressed_handler(tl)
     errors = _record_errors(handler)
     tl.warning("before the disk filled up")
@@ -205,6 +207,30 @@ def test_the_flusher_outlives_a_failed_write_it_cannot_report(tmp_path, monkeypa
     assert _wait_for(lambda: "written by the timer later" in salvage_log_text(path)), "the flusher died"
     monkeypatch.undo()
     close_tee_logger(tl)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with another test's flusher thread running
+def test_a_forked_childs_first_warning_is_written_at_once(tmp_path):
+    # the parent's last WARNING written at once is the parent's: a child is a run of its own, which a kill
+    # can end, so its first one goes to disk at once (Python 3.6 too, which tells the fork by the pid)
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=3600)
+    tl.warning("the parent's first warning")  # at once: the parent's next one waits for the timer
+    path = Path(tl.logFileName)
+    pid = os.fork()
+    if pid == 0:  # the child: never return into pytest
+        try:
+            tl.warning("the child's first warning")
+        finally:
+            os._exit(0)  # no flush at exit: only a write at once keeps it
+    _pid, status = os.waitpid(pid, 0)
+    text = read_log_text(path)
+    tl.warning("the parent's second warning")
+    waited = "the parent's second warning" not in read_log_text(path)
+    close_tee_logger(tl)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+    assert "the child's first warning" in text, text
+    assert waited  # the child's write leaves the parent's interval as it was
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -431,8 +457,12 @@ def test_a_record_logged_while_a_batch_is_compressed_gets_its_own_member(tmp_pat
 
     handler._compress = compress
     tl.info("buffered")
-    tl.warning("flushes")
+    tl.info("flushes")
+    # a flush that no WARNING made (the timer's, the one at exit, an INFO's once the interval is over),
+    # so the handler's WARNING is the first of its interval and is written at once, inside it
+    handler.flush()
     path = Path(tl.logFileName)
+    assert "from-signal-handler" in read_log_text(path)  # on disk before close
     close_tee_logger(tl)
     text = read_log_text(path)
     assert interrupted
@@ -475,7 +505,8 @@ def test_a_real_signal_that_logs_while_a_member_is_finished_leaves_whole_members
     old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.warning("from-signal-handler"))
     try:
         tl.info("buffered")
-        tl.warning("flushes")
+        tl.info("flushes")
+        handler.flush()  # no WARNING's flush, so the handler's is the first of its interval: written at once
     finally:
         signal.signal(signal.SIGUSR1, old)
     path = Path(tl.logFileName)
@@ -484,6 +515,7 @@ def test_a_real_signal_that_logs_while_a_member_is_finished_leaves_whole_members
     assert sent
     for msg in ("buffered", "flushes", "from-signal-handler"):
         assert text.count(msg) == 1, text
+    assert text.find("from-signal-handler") < text.find("buffered"), text  # its own member, inside the flush
 
 
 @pytest.mark.parametrize("backend", ["xz", "gzip"])
@@ -574,6 +606,9 @@ def test_a_signal_handler_that_logs_loses_and_repeats_no_record_wherever_it_land
 
     def handler(signum, frame):
         now["ran"] += 1
+        # made the first WARNING of its interval (the interrupted one is written at once), so it is
+        # written at once wherever it lands: a flush inside the flush
+        _compressed_handler(now["tl"])._last_at_once = float("-inf")
         now["tl"].warning("from-signal-handler")
 
     old = signal.signal(signal.SIGUSR1, handler)
@@ -786,11 +821,50 @@ def test_infinite_flush_interval_starts_no_flusher(tmp_path, flusher_watch, inte
     assert not handler._batch  # WARNING+ still writes
     path = Path(tl.logFileName)
     assert "flush-now" in read_log_text(path)  # on disk before close
+    tl.warning("flush-again")  # each one: with no timer, one that waited would wait until close
+    assert "flush-again" in read_log_text(path)
     tl.info("last")
     close_tee_logger(tl)
     assert "last" in read_log_text(path)  # close writes
     assert flusher_watch.started == 0
     assert flusher_watch.tracebacks == 0, flusher_watch.err.getvalue()
+
+
+def test_a_zero_flush_interval_writes_every_record_at_once(tmp_path):
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=0)
+    path = Path(tl.logFileName)
+    start = count_members(path)  # the "Starting" line's
+    for n, log in enumerate((tl.info, tl.warning, tl.warning, tl.info), 1):
+        log(f"record {n}")
+        assert count_members(path) == start + n and f"record {n}" in read_log_text(path)
+    close_tee_logger(tl)
+
+
+def test_a_warning_that_waits_is_written_by_the_timer(tmp_path):
+    # within flush_interval of the last one written at once, a WARNING waits as an INFO line does, and the
+    # flusher writes it at most flush_interval after the write before it
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=0.3)
+    path = Path(tl.logFileName)
+    tl.error("the first error")
+    tl.error("the second error")
+    assert _wait_for(lambda: "the second error" in read_log_text(path))
+    assert count_members(path) == 2
+    close_tee_logger(tl)
+
+
+def test_a_warning_is_written_at_once_again_once_the_interval_has_passed_since_the_last_one_that_was(tmp_path):
+    # the interval counts from the last WARNING written at once, not from the last WARNING: a program that
+    # warns every few seconds still gets one written at once each interval
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=2)
+    path = Path(tl.logFileName)
+    tl.error("error 1")  # written at once
+    time.sleep(1)
+    tl.error("error 2")  # waits: the timer writes it 2 s after the first
+    assert "error 2" not in read_log_text(path)
+    assert _wait_for(lambda: "error 2" in read_log_text(path))
+    tl.error("error 3")  # 2 s since the first was written, about 1 s since the second: at once
+    assert "error 3" in read_log_text(path)
+    close_tee_logger(tl)
 
 
 def test_a_full_batch_is_written_without_waiting_for_the_interval(tmp_path):

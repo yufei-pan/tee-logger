@@ -351,7 +351,8 @@ def test_a_midnight_switch_after_a_call_on_the_stream_loses_no_record(tmp_path, 
         backend = _log_kind(kind)["in_place_compression"]
         suffix = Tee_Logger._COMPRESSION_BACKENDS[backend][1]
         old, new = tmp_path / ("old.log" + suffix), tmp_path / ("new.log" + suffix)
-        handler = Tee_Logger._CompressedFileHandler(str(old), backend, encoding=marked)
+        # with no timer each WARNING is written at once, the second too
+        handler = Tee_Logger._CompressedFileHandler(str(old), backend, flush_interval=float("inf"), encoding=marked)
     errors = []
     handler.handleError = lambda record: errors.append(sys.exc_info()[1])
 
