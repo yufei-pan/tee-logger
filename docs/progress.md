@@ -9,6 +9,11 @@ State at 2026-11-30: v6.51 is the latest release (the merge of feat/651, abd00d9
 
 ## Open work
 
+### tee-logger 6.52 (issues #2 and #3, filed 2026-12-03 from a downstream check of the cas-toolbox 2026.49.3 upgrade; no written plan)
+The user, 2026-12-03 (relayed by chief): "I have downstream user ( the other machine ) integrate / check for using new cas scripts. it have found several issues. I have it post these to github. can you ask cas to check them as well?"
+- **#2: a record logged during interpreter shutdown prints a "Logging error" traceback (6.51; 6.40 printed none).** State: being verified and fixed (f652t, branch feat/652 from master d896877, 2026-12-03). Next: review, release as 6.52, "Fixes #2" in the fix's commit. From: issue #2, not asked.
+- **#3: an error-heavy compressed log grows about 12 times faster than 6.40's (one xz stream per flush).** It falls under the approved entry "Frequent flushes make gzip and zstd logs larger" (2026-10-24, "Whole members (Recommended)"), whose revisit line ("a program that warns often ... needs smaller gzip or zstd logs") this report meets. State: design check running (dc652t, 2026-12-03): is a member per WARNING-or-higher record needed, and which route keeps the file readable at about 6.40's size. Next: its answer; a question for the user if it changes what was approved or the README's promise. From: issue #3, not asked.
+
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
 
