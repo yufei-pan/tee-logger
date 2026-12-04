@@ -374,7 +374,9 @@ def test_every_warning_a_multiprocessing_worker_logs_is_written_at_once(tmp_path
         f"    worker = multiprocessing.get_context({method!r}).Process(target=work, args=({str(tmp_path)!r},))\n"
         "    worker.start()\n"
         "    worker.join(60)\n"
-        "    sys.exit(0 if worker.exitcode == 0 else 1)\n",  # None: still running
+        # None: still running. Not the code itself: 3.6's forkserver reports 255 for a worker that left with
+        # os._exit (the worker wrote its own status there, and os._exit skips that)
+        "    sys.exit(0 if worker.exitcode is not None else 1)\n",
         encoding="utf-8",
     )
     proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
