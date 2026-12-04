@@ -100,7 +100,7 @@ MyApp_log/
     └── MyApp_2025-02-10_01-33-26.log
 ```
 
-A process that runs past midnight closes its file and continues in the new day's folder; the first line there names the file it continued from. A record logged while Python exits (from a `__del__`) stays in the file of the day it is in.
+A process that runs past midnight closes its file and continues in the new day's folder; the first line there names the file it continued from. A record logged while Python exits (from a `__del__`) goes to the file in use, past midnight too.
 
 Log files are opened without following symlinks, so a link planted at a predictable log path cannot redirect writes into another file. Still, avoid pointing `systemLogFileDir` (or running with the default `.`) at a directory other users can write to.
 
