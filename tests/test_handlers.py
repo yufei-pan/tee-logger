@@ -505,26 +505,30 @@ _EXIT_KINDS = {"bin": {}, "text": {"binary_mode": False}, "gzip": {"in_place_com
                "zstd": {"in_place_compression": "zstd"}}
 
 
-def _log_while_exiting(tmp_path, holder, kwargs, records, after_midnight=False):
+def _log_while_exiting(tmp_path, holder, kwargs, records, after_midnight=False, method="info"):
     """Run a program whose object logs ``records`` records from its __del__ as the interpreter exits.
 
-    Returns the finished process and the program's log files.
+    Each is logged with the teeLogger's ``method``, while an exception is being handled. Returns the finished
+    process and the program's log files.
     """
     import subprocess
 
+    kwargs = {"suppressPrintout": True, "compressLogAfterMonths": 0, "deleteLogAfterYears": 0, **kwargs}
     script = tmp_path / "exits.py"
     script.write_text(
         "import builtins, gc, sys, types\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
         "from Tee_Logger import teeLogger\n"
-        f"tl = teeLogger(systemLogFileDir={str(tmp_path)!r}, programName='exits', suppressPrintout=True,\n"
-        f"               compressLogAfterMonths=0, deleteLogAfterYears=0, **{kwargs!r})\n"
+        f"tl = teeLogger(systemLogFileDir={str(tmp_path)!r}, programName='exits', **{kwargs!r})\n"
         "class LogsWhenFreed:\n"
         "    def __init__(self):\n"
         "        self.tl, self.finalizing = tl, sys.is_finalizing  # module globals may be gone at exit\n"
         "    def __del__(self):\n"
         f"        for i in range({records}):\n"
-        "            self.tl.info('freed %d, finalizing=%s' % (i, self.finalizing()))\n"
+        "            try:\n"
+        "                raise ValueError('boom')  # what teeexception reports\n"
+        "            except ValueError:\n"
+        f"                getattr(self.tl, {method!r})('freed %d, finalizing=%s' % (i, self.finalizing()))\n"
         "obj = LogsWhenFreed()\n"
         f"{_EXIT_HOLDERS[holder]}\n"
         "del obj\n"
@@ -563,3 +567,17 @@ def test_the_first_record_after_midnight_logged_while_python_exits_stays_in_the_
     assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
     assert len(files) == 1, files
     assert "freed 0, finalizing=True\n" in read_log_text(files[0])
+
+
+@pytest.mark.parametrize("holder", ["module", "builtins"])
+def test_teeexception_while_python_exits_prints_its_line(tmp_path, holder):
+    # 6.51 imported traceback for the printed summary there: the import failed, the line was not printed, and
+    # the caller's __del__ got the error (a traceback on stderr)
+    proc, files = _log_while_exiting(tmp_path, holder, {"suppressPrintout": False}, records=1, method="teeexception")
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    errors = proc.stderr.decode(errors="replace").splitlines()
+    assert len(errors) == 1 and errors[0].startswith("[INFO] Log file: "), errors  # the banner only
+    assert proc.stdout.decode().splitlines() == ["[ERROR] freed 0, finalizing=True: ValueError: boom"], proc.stdout
+    assert len(files) == 1, files
+    text = read_log_text(files[0])
+    assert "freed 0, finalizing=True\n" in text and "ValueError: boom" in text, text

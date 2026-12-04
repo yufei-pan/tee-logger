@@ -42,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import weakref
 
 version = '6.52'
@@ -964,7 +965,6 @@ def _with_exception_summary(msg):
     exc_type, exc_value = sys.exc_info()[:2]
     if exc_type is None:
         return str(msg)
-    import traceback
     return f'{msg}: {traceback.format_exception_only(exc_type, exc_value)[-1].strip()}'
 
 class teeLogger:
