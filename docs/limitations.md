@@ -8,9 +8,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   bz2 stream, a zstd frame), so it does not use what earlier batches held, and carries a header of its own.
   A log is written at most `flush_interval` seconds after a record, at once for a WARNING or higher when
   none was written at once in the last `flush_interval` seconds (for each one, as 6.51 did, in a child
-  forked after Tee_Logger was imported (3.7+; on 3.6 see the 3.6 entry below), a multiprocessing worker,
-  once the flusher thread could not be started, and with an infinite or NaN interval), before a fork
-  (3.7+), and at exit. So a run
+  forked after Tee_Logger was imported (on 3.6, one handed the importer's pid back may not: see the 3.6
+  entry below), a multiprocessing worker, once the flusher thread could not be started, and with an
+  infinite or NaN interval), before a fork (3.7+), and at exit. So a run
   that is killed, or that ends in `os._exit` or an `os.exec*` call (which run no exit hook either; see the
   entry on them below), keeps its first warning or error and everything before it, but can lose what was
   not yet written when it ended, warnings and errors that did not go at once included: while the flusher
@@ -71,6 +71,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   batch, and "One per failure (Recommended)" for the reports. Plain logs: 2026-11-30, the user chose
   "Whole or absent (Recommended)": "A record that cannot be written is dropped with an error on stderr;
   the approved entry for compressed logs is widened to plain logs."
+
+### On a full disk, a forked process's cut can damage another process's write
+- Kind: deferred (6.54)
+- What the operator sees: a child forked after Tee_Logger was imported (a fork-started multiprocessing
+  worker too) writes through its parent's open log file, and with it the file offset both write through.
+  When a write comes up short (a full disk), it is cut back to the offset less what it wrote. If the other
+  process writes in the instant between the short write and the cut (room freed on the disk just then),
+  the offset is the other's, so the cut takes the end of the other's member (or line) and leaves part of
+  this one: a compressed log cannot be read past that point, and a plain log gets part of this line
+  followed by the other's line cut short. Found by reading the code, not reproduced; 6.52 has the same
+  cut.
+- Why: append mode puts each write at the end of the file but leaves the shared offset where the latest
+  write of either process ended, and the cut reads it after the write.
+- Plan: take the cut from the file's size before the write (`fstat`), or give a forked process its own
+  open of the file.
+- Revisit when: 6.54.
 
 ### binary_mode=False does not apply to compressed logs
 - Kind: known limitation
@@ -147,9 +163,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   importer when the daemon logged a record after its own fork, so its warnings wait as the importer's do,
   and one that ends in `os._exit` (a `socketserver.ForkingMixIn` child) can lose them: 0 of 3 errors kept,
   measured with a real wrap. Where the daemon logged nothing after its fork, the child keeps the launcher's
-  handler state, whose flusher does not run in it, and writes each warning at once. At most
-  one child per wrap: about once an hour for a daemon that forks 10 children a second with a `pid_max` of
-  32768. 3.7+ is affected by none of these (it has at-fork hooks).
+  handler state, whose flusher does not run in it, and writes each warning at once. No flusher thread
+  starts in it either, so its records below WARNING reach the disk on the next warning, on the next record
+  once `flush_interval` has passed since the last write, and at exit, not on a timer. At most one child per
+  wrap: about once an hour for a daemon that forks 10 children a second with a `pid_max` of 32768. 3.7+ is
+  affected by none of these (it has at-fork hooks).
 - Why: 3.6 is past its end of life; the pid check covers batches and the flusher at one
   `os.getpid()` per record, and nothing in a handler can take back a lock a thread of the parent held.
 - Revisit when: 3.6 support ends, and the pid check can go.
@@ -187,12 +205,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (while the flusher thread runs, at most its last `flush_interval` seconds of records; see the first entry
   for the other cases): INFO lines and, from 6.52, the warnings and errors among them that did not go at
   once. So can the child of a bare `os.fork()` that imports Tee_Logger only after the fork. Calling
-  `logging.shutdown()` before the end keeps them. A child forked after the import (3.7+; on 3.6 see the
-  3.6 entry above) and a multiprocessing worker write each warning at once, as does a logger with an
-  infinite or NaN interval or whose flusher thread could not be started. Measured on a program that logs
-  5 INFO and then 3 ERROR lines and calls `os._exit(0)`, and on a bare fork's child that does the same,
-  importing Tee_Logger after the fork (Python 3.6 and 3.11, xz and gzip, 3 runs each): 6.51 kept 3 of the
-  3 errors, 6.52 keeps 1; both keep the INFO lines, written with the first error.
+  `logging.shutdown()` before the end keeps them. A child forked after the import (on 3.6, one handed the
+  importer's pid back may not: see the 3.6 entry above) and a multiprocessing worker write each warning at
+  once, as does a logger with an infinite or NaN interval or whose flusher thread could not be started.
+  Measured on a program that logs 5 INFO and then 3 ERROR lines and calls `os._exit(0)`, and on a bare
+  fork's child that does the same, importing Tee_Logger after the fork (Python 3.6 and 3.11, xz and gzip,
+  3 runs each): 6.51 kept 3 of the 3 errors, 6.52 keeps 1; both keep the INFO lines, written with the
+  first error.
 - Why: neither ending runs an exit hook, and nothing a handler can look at tells a process that will end
   so from one that exits normally, or a child forked before the import from a new process (no at-fork hook
   ran in it). The only cure inside the handler is 6.51's rule in every process, a write per warning, which

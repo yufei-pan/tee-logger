@@ -181,8 +181,8 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.53 from 6.52
 
-- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other forked child does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. A child handed back the pid its logger was made under also starts a flusher thread of its own, so its INFO lines reach the disk within `flush_interval` seconds; 6.52 left them for a record logged after `flush_interval` seconds, a warning, or the exit. Python 3.6, which has no at-fork hooks, keeps 6.52's behaviour.
-- Forked children and multiprocessing workers still write each warning at once, so their logs keep 6.52's size (an open question; see [docs/limitations.md](docs/limitations.md)). Nothing else an operator sees changes, and nothing to change.
+- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other child forked after the import does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. On Python 3.6, which has no at-fork hooks, such a child can still be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
+- Children forked after Tee_Logger was imported, and multiprocessing workers, still write each warning at once, so their logs keep 6.52's size (an open question; see [docs/limitations.md](docs/limitations.md)). Nothing else an operator sees changes, and nothing to change.
 
 ## Upgrading to 6.52 from 6.51
 
