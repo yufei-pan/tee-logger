@@ -250,8 +250,8 @@ def test_a_forked_child_handed_the_importers_pid_is_still_a_child(tmp_path, monk
     # Tee_Logger (its launcher, gone by then); the at-fork hook marks the child, so it still writes each
     # warning at once (6.52 told a child by its pid alone, took that one for the importer, and kept 1 of 2).
     # The exit code (3 without the hook) is what pins the hook: patching getpid in the parent also leaves the
-    # child's handler holding the child's own pid, so its copy of the parent's flusher, not alive in the child,
-    # writes both warnings at once whatever the hook does.
+    # child's handler holding the child's own pid, so its copy of the parent's flusher is not alive in the child,
+    # and that alone makes emit write both warnings at once, whatever the hook does.
     importer = Tee_Logger._IMPORT_PID
     assert importer == os.getpid()  # this process imported Tee_Logger, and made the handler below
     tl = make_tee_logger(tmp_path, program_name="wrap", in_place_compression="gzip", flush_interval=3600)

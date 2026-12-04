@@ -81,8 +81,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the end of the other's member (or line) and leaves part of this one: a compressed log cannot be read
   past that point, and a plain log gets part of this line followed by the other's line cut short. Two
   processes that open the same log on their own (two runs of one program, the same day) can lose the
-  other's whole member or line instead, with the file still readable. Forced in a test, not seen in a real
-  run; 6.52 has the same cut.
+  other's whole member or line instead, with the file still readable. The partial member was forced in a
+  test and the whole-member loss is read from the code; neither was seen in a real run, and 6.52 has the
+  same cut.
 - Why: append mode puts each write at the end of the file, but the cut cannot tell the other's bytes
   from its own once both are written.
 - Plan: hold an exclusive lock on the file across each write and its cut (measured for cost first); a cut
@@ -155,7 +156,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: Python 3.6 has no at-fork hooks, so a compressed handler finds out about a fork
   from its pid, at the child's first record. A child then still leaves the parent's waiting records to the
-  parent and starts a flusher of its own, and a multiprocessing worker writes its last records. But nothing
+  parent and starts a flusher of its own (but see the pid-wrap child below), and a multiprocessing worker
+  writes its last records. But nothing
   is written before the fork, so a daemon whose parent leaves with `os._exit` loses the records still waiting
   then (its startup lines). And, as with any logging handler on 3.6, a child forked while another thread holds the
   handler's lock (writing a record or a batch, or switching to the new day's file) hangs at its first
