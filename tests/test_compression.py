@@ -240,7 +240,7 @@ def test_warning_flushes_everything_before_a_crash(tmp_path, backend):
 def test_only_the_first_warning_of_an_interval_is_written_at_once(tmp_path, backend):
     # The first WARNING or higher goes to disk at once with the records before it, so a killed run keeps
     # it; later ones within flush_interval wait for the timer, as INFO lines do. 6.51 wrote each as a member
-    # of its own: a run that logged 50 errors made an xz log 12 times 6.40's (issue #3).
+    # of its own: runs that logged 50 errors each made an xz log 11 to 12 times 6.40's (issue #3).
     _skip_if_unavailable(backend)
     tl = make_tee_logger(tmp_path, in_place_compression=backend, flush_interval=3600)
     path = Path(tl.logFileName)

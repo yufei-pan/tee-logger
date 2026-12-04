@@ -5,7 +5,8 @@ agreed behaviour here. For the full story of a line, find the entry with the sam
 `lessons-full.md`.
 
 When one has to change, add the full entry to `lessons-full.md` and one line here, newest last, in the
-same commit as the change. Keep this file under 20 KB: at the cap, merge lines before adding.
+same commit as the change. Never merge lines to save space; before this file passes 80 KB (what one
+Claude Code read returns, measured 2026-11-15), ask the user.
 
 - **2026-10-29 tee-logger: Compressed log handlers**: anything appended to a shared file must be self-contained per write; expose the configuration (a backend name), not the classes behind it.
 - **2026-11-25 tee-logger: Byte order marks**: what an encoding writes once per text (a byte order mark) belongs to the file: encode each record without it and write it where the file is empty; in a compressed file only in the first member, as readers join the members into one text.

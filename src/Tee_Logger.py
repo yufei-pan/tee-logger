@@ -779,10 +779,11 @@ class _CompressedFileHandler(_LogFileHandler):
 
     The batch is written when a WARNING or higher record is logged and none was
     written at once in the last ``flush_interval`` seconds (every one in a child
-    forked after this module was imported or a multiprocessing worker, and where no
-    flusher thread runs), once ``flush_interval`` seconds have passed since the last
-    write (checked on every record, and by a background thread so a quiet tail still
-    reaches the disk), once it holds ``_FLUSH_BATCH_MAX`` bytes, and at close.
+    forked after this module was imported or a multiprocessing worker, and where the
+    flusher thread could not be started, from the record after the one that tried),
+    once ``flush_interval`` seconds have passed since the last write (checked on
+    every record, and by a background thread so a quiet tail still reaches the
+    disk), once it holds ``_FLUSH_BATCH_MAX`` bytes, and at close.
     ``flush_interval=0`` (or below) writes every record; an infinite one (or NaN)
     never writes on a timer, runs no thread, and writes every WARNING or higher at
     once. A batch that cannot be written is dropped, and the failure reported.
@@ -832,11 +833,12 @@ class _CompressedFileHandler(_LogFileHandler):
             # A WARNING or higher is written at once, with the records before it, when none was written at once
             # in the last flush_interval seconds: a killed run keeps its first error. Later ones wait for the
             # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
-            # xz log was 12 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
+            # xz log was 11 to 12 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
             # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
-            # started) and in a process that can end without exit hooks (a child forked after this module was
-            # imported, a multiprocessing worker): there, waiting kept 4 of 40 errors of bare fork children that
-            # left with os._exit (measured). See _may_end_without_exit_hooks for the processes it cannot tell.
+            # started, from the record after the one that tried) and in a process that can end without exit
+            # hooks (a child forked after this module was imported, a multiprocessing worker): there, waiting
+            # kept 4 of 40 errors of bare fork children that left with os._exit (measured). See
+            # _may_end_without_exit_hooks for the processes it cannot tell.
             at_once = record.levelno >= logging.WARNING and (
                 now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval)
                 or self._no_flusher or _may_end_without_exit_hooks(self._pid))
