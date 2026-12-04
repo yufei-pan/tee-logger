@@ -749,7 +749,7 @@ def _compressor(backend, level):
 _FLUSH_WAIT_MAX = 3600
 # Bytes of records held in memory at most, whatever the interval
 _FLUSH_BATCH_MAX = 1 << 20
-# The process that imported this module: in any other, a forked child, records were logged after a fork
+# The process that imported this module: one with another pid is a child forked from it (or from its children)
 _IMPORT_PID = os.getpid()
 
 def _may_end_without_exit_hooks(pid):
@@ -829,7 +829,7 @@ class _CompressedFileHandler(_LogFileHandler):
             # xz log was 11 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
             # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
             # started) and in a process that can end without exit hooks (a forked child, a multiprocessing
-            # worker): there, waiting kept 4 of 40 errors of bare fork children that left with os._exit.
+            # worker): there, waiting kept 4 of 40 errors of bare fork children that left with os._exit (measured).
             at_once = record.levelno >= logging.WARNING and (
                 now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval)
                 or self._no_flusher or _may_end_without_exit_hooks(self._pid))
@@ -908,8 +908,8 @@ class _CompressedFileHandler(_LogFileHandler):
                 # A Ctrl-C, or a signal handler's sys.exit(), on the main thread: put the records
                 # back in front, in order, so the flush at exit writes them; a record a handler
                 # logged meanwhile and left waiting stays behind them (one it wrote itself, a
-                # WARNING written at once, is already in the file). Not once the write has started, so a
-                # batch it put on disk is not written again.
+                # WARNING written at once, is already in the file). Not once the write has
+                # started, so a batch it put on disk is not written again.
                 if not writing:
                     self._batch.extendleft(reversed(batch))
                     self._batch_size += sum(map(len, batch))
@@ -1069,12 +1069,11 @@ class teeLogger:
             hold is dropped with a logging error. Compressed logs are always binary.
         flush_interval: Seconds between writes of compressed logs (default
             ``30``); a WARNING or higher is written at once when none was written
-            at once in the last ``flush_interval`` seconds. ``0`` writes every record, which
-            compresses far worse, and ``float('inf')`` (or NaN) writes only on
-            each WARNING and above, once 1 MiB of records is waiting, and at
-            close and shutdown. It is taken as a
-            float, so a value ``float()`` refuses raises when a compressed log file
-            will use it.
+            at once in the last ``flush_interval`` seconds. ``0`` writes every
+            record, which compresses far worse, and ``float('inf')`` (or NaN)
+            writes only on each WARNING and above, once 1 MiB of records is
+            waiting, and at close and shutdown. It is taken as a float, so a
+            value ``float()`` refuses raises when a compressed log file will use it.
 
     Examples:
         >>> tl = teeLogger(noLog=True, suppressPrintout=True, programName='doctest')
