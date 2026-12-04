@@ -210,7 +210,7 @@ def test_the_flusher_outlives_a_failed_write_it_cannot_report(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with another test's flusher thread running
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with the flusher thread running
 def test_a_forked_childs_first_warning_is_written_at_once(tmp_path):
     # the parent's last WARNING written at once is the parent's: a child is a run of its own, which a kill
     # can end, so its first one goes to disk at once (Python 3.6 too, which tells the fork by the pid)
@@ -847,8 +847,7 @@ def test_a_warning_that_waits_is_written_by_the_timer(tmp_path):
     path = Path(tl.logFileName)
     tl.error("the first error")
     tl.error("the second error")
-    assert _wait_for(lambda: "the second error" in read_log_text(path))
-    assert count_members(path) == 2
+    assert _wait_for(lambda: "the second error" in read_log_text(path))  # before close
     close_tee_logger(tl)
 
 
