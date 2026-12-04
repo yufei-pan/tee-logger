@@ -245,21 +245,63 @@ def test_every_warning_a_forked_child_logs_is_written_at_once(tmp_path, made):
 @pytest.mark.skipif(not hasattr(os, "fork") or sys.version_info < (3, 7),
                     reason="needs os.fork, and at-fork hooks (3.6 tells a child by its pid alone)")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with a flusher thread running
-def test_a_forked_child_handed_the_importers_pid_is_still_a_child():
+def test_a_forked_child_handed_the_importers_pid_is_still_a_child(tmp_path, monkeypatch):
     # once the pids wrap, a child of a daemonized program can get the pid of the process that imported
     # Tee_Logger (its launcher, gone by then); the at-fork hook marks the child, so it still writes each
-    # warning at once (6.52 told a child by its pid alone, and took that one for the importer)
+    # warning at once (6.52 told a child by its pid alone, took that one for the importer, and kept 1 of 2)
     importer = Tee_Logger._IMPORT_PID
+    assert importer == os.getpid()  # this process imported Tee_Logger, and made the handler below
+    tl = make_tee_logger(tmp_path, program_name="wrap", in_place_compression="gzip", flush_interval=3600)
+    path = Path(tl.logFileName)
+    # true here; in the child it answers the importer's pid from the child's first instruction, as after a wrap
+    monkeypatch.setattr(os, "getpid", lambda: importer)
     pid = os.fork()
     if pid == 0:  # the child: never return into pytest
         code = 1
         try:
+            tl.warning("the child's first warning")
+            tl.warning("the child's second warning")
             code = 0 if Tee_Logger._may_end_without_exit_hooks(importer) else 3
         finally:
-            os._exit(code)
+            os._exit(code)  # no flush at exit: only the writes made at once keep them
+    monkeypatch.undo()
     _pid, status = os.waitpid(pid, 0)
+    text = read_log_text(path)
+    close_tee_logger(tl)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+    assert "the child's first warning" in text and "the child's second warning" in text, text
     assert not Tee_Logger._may_end_without_exit_hooks(os.getpid())  # the hook runs in the child only
+
+
+@pytest.mark.skipif(not hasattr(os, "fork") or sys.version_info < (3, 7),
+                    reason="needs os.fork, and at-fork hooks (3.6 tells a child by its pid alone)")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with a flusher thread running
+def test_a_forked_child_handed_its_handlers_pid_starts_a_flusher_of_its_own(tmp_path, monkeypatch):
+    # a child that gets back the pid its handler was made under (after a wrap) is still a child to the handler:
+    # the at-fork hook marks the handler, so the child drops the parent's flusher, and a record that waits starts
+    # one here, whose timer writes it. A handler that told the fork by its pid kept the parent's flusher event
+    # in that child, so no flusher started, and no timer wrote the INFO lines.
+    # 1 s: the child's record comes well within it of the write before the fork, so it waits for the timer.
+    tl = make_tee_logger(tmp_path, program_name="wrap", in_place_compression="gzip", flush_interval=1)
+    handler = _compressed_handler(tl)
+    tl.info("starts the parent's flusher")
+    assert handler._flusher_stop is not None
+    path = Path(tl.logFileName)
+    made_under = handler._pid
+    monkeypatch.setattr(os, "getpid", lambda: made_under)  # as in the test above
+    pid = os.fork()
+    if pid == 0:  # the child: never return into pytest
+        code = 1
+        try:
+            tl.info("the child's line that waits")
+            code = 0 if _wait_for(lambda: "the child's line that waits" in salvage_log_text(path)) else 3
+        finally:
+            os._exit(code)  # no flush at exit: only the child's timer writes the line
+    monkeypatch.undo()
+    _pid, status = os.waitpid(pid, 0)
+    close_tee_logger(tl)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+    assert "the child's line that waits" in read_log_text(path)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -1141,7 +1183,7 @@ def test_a_logger_whose_flusher_cannot_start_keeps_every_error_of_an_os_exit(tmp
     if proc.returncode == 5:
         pytest.skip("RLIMIT_NPROC does not stop threads here (root, or not Linux)")
     assert proc.returncode == 0, proc.stderr.decode()
-    assert "can't start new thread" in proc.stderr.decode(), proc.stderr.decode()  # the one report of the start
+    assert proc.stderr.decode().count("can't start new thread") == 1, proc.stderr.decode()  # the one report of the start
     text = "".join(read_log_text(path) for path in find_log_files(tmp_path / "nproc_log"))
     assert all(f"error {i}\n" in text for i in range(3)), text
 

@@ -755,8 +755,13 @@ _FLUSH_BATCH_MAX = 1 << 20
 _IMPORT_PID = os.getpid()
 
 def _in_forked_child():
+    """The at-fork hook in the child (Python 3.7+): marks the process, and each compressed handler, as forked.
+    A handler's pid of None makes its next record, flush or close start over (_forked()), also in a child handed
+    the pid the handler was made under once the pids wrap, which a pid comparison takes for the parent."""
     global _IMPORT_PID
     _IMPORT_PID = None
+    for handler in list(_COMPRESSED_HANDLERS):
+        handler._pid = None
 
 def _may_end_without_exit_hooks(pid):
     """True in a child forked after this module was imported (``pid`` is not the importer's) or
@@ -819,9 +824,9 @@ class _CompressedFileHandler(_LogFileHandler):
 
     def _forked(self):
         """Start over in a forked child: what the parent buffered is the parent's to write,
-        and its flusher thread is not running here. Told by the pid, as Python 3.6 runs no
-        at-fork hooks. _flusher keeps the parent's thread until a start here replaces it: it
-        is read only where _flusher_stop is set."""
+        and its flusher thread is not running here. Told by the pid, which the at-fork hook
+        sets to None (Python 3.6 runs no at-fork hooks). _flusher keeps the parent's thread
+        until a start here replaces it: it is read only where _flusher_stop is set."""
         self._batch.clear()
         self._batch_size, self._flusher_stop = 0, None
         self._pid = os.getpid()
@@ -860,8 +865,9 @@ class _CompressedFileHandler(_LogFileHandler):
                 # Looked at again: a record logged inside those two calls (a signal handler's) may have started
                 # one, and a second would outlive close(). The thread before its stop event, so a record that
                 # finds the event finds the thread too. Once the event is set no start is tried again: a thread
-                # that could not be started (start() raises when the process is out of threads) is not alive. A
-                # start cut before that (a Ctrl-C in threading.Thread()) is tried by the next record that waits.
+                # that could not be started (start() raises when the process is out of threads) is not alive, nor
+                # is one whose start() a Ctrl-C cut before the thread ran. A start cut before the event is set (a
+                # Ctrl-C in threading.Event() or threading.Thread()) is tried by the next record that waits.
                 if self._flusher_stop is None:
                     self._flusher = thread
                     self._flusher_stop = stop
