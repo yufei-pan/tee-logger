@@ -58,7 +58,7 @@ Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - A program that ends in `os._exit` or an `os.exec*` call without `logging.shutdown()` first can lose, as a killed one does, what was not yet written, warnings that did not go at once included (6.51 wrote each one at once); so can the child of a bare `os.fork()` that imports Tee_Logger only after the fork.
-- On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record. A forked child handed the importer's pid back after the pids wrap is taken for the importer, so its warnings wait.
+- On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record. A forked child handed the importer's pid back after the pids wrap can be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
 
 Disable file logging:
 
@@ -181,7 +181,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.53 from 6.52
 
-- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other child forked after the import does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. On Python 3.6, which has no at-fork hooks, such a child can still be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
+- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other child forked after the import does. 6.52 took it for the importer, so its later warnings could wait, and one that ended in `os._exit` could lose them. On Python 3.6, which has no at-fork hooks, such a child can still be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
 - Children forked after Tee_Logger was imported, and multiprocessing workers, still write each warning at once, so their logs keep 6.52's size (an open question; see [docs/limitations.md](docs/limitations.md)). Nothing else an operator sees changes, and nothing to change.
 
 ## Upgrading to 6.52 from 6.51

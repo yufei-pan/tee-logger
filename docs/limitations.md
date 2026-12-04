@@ -72,20 +72,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   "Whole or absent (Recommended)": "A record that cannot be written is dropped with an error on stderr;
   the approved entry for compressed logs is widened to plain logs."
 
-### On a full disk, a forked process's cut can damage another process's write
+### On a full disk, a write's cut can damage or remove another process's write
 - Kind: deferred (6.54)
-- What the operator sees: a child forked after Tee_Logger was imported (a fork-started multiprocessing
-  worker too) writes through its parent's open log file, and with it the file offset both write through.
-  When a write comes up short (a full disk), it is cut back to the offset less what it wrote. If the other
-  process writes in the instant between the short write and the cut (room freed on the disk just then),
-  the offset is the other's, so the cut takes the end of the other's member (or line) and leaves part of
-  this one: a compressed log cannot be read past that point, and a plain log gets part of this line
-  followed by the other's line cut short. Found by reading the code, not reproduced; 6.52 has the same
-  cut.
-- Why: append mode puts each write at the end of the file but leaves the shared offset where the latest
-  write of either process ended, and the cut reads it after the write.
-- Plan: take the cut from the file's size before the write (`fstat`), or give a forked process its own
-  open of the file.
+- What the operator sees: when a write comes up short (a full disk), it is cut back by what it wrote. If
+  another process writes the same log in the instant between the short write and the cut (room freed on
+  the disk just then), the cut can take the other's bytes. A child forked after Tee_Logger was imported (a
+  fork-started multiprocessing worker too) shares its parent's open file and its offset, so the cut takes
+  the end of the other's member (or line) and leaves part of this one: a compressed log cannot be read
+  past that point, and a plain log gets part of this line followed by the other's line cut short. Two
+  processes that open the same log on their own (two runs of one program, the same day) can lose the
+  other's whole member or line instead, with the file still readable. Forced in a test, not seen in a real
+  run; 6.52 has the same cut.
+- Why: append mode puts each write at the end of the file, but the cut cannot tell the other's bytes
+  from its own once both are written.
+- Plan: hold an exclusive lock on the file across each write and its cut (measured for cost first); a cut
+  taken from the size before the write, or a forked process's own open of the file, would end the partial
+  member but not the loss of the other's whole write.
 - Revisit when: 6.54.
 
 ### binary_mode=False does not apply to compressed logs
@@ -159,15 +161,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   handler's lock (writing a record or a batch, or switching to the new day's file) hangs at its first
   record: 3.6 does not re-create handler locks in a child. With xz, a 30 s interval and a fork now and then,
   that is about one fork in 15,000. Proposed, waiting for the user's answer: a child handed the importer's
-  pid back once the pids wrap (a daemonized program's, after its launcher has exited) is taken for the
-  importer when the daemon logged a record after its own fork, so its warnings wait as the importer's do,
-  and one that ends in `os._exit` (a `socketserver.ForkingMixIn` child) can lose them: 0 of 3 errors kept,
-  measured with a real wrap. Where the daemon logged nothing after its fork, the child keeps the launcher's
-  handler state, whose flusher does not run in it, and writes each warning at once. No flusher thread
-  starts in it either, so its records below WARNING reach the disk on the next warning, on the next record
-  once `flush_interval` has passed since the last write, and at exit, not on a timer. At most one child per
-  wrap: about once an hour for a daemon that forks 10 children a second with a `pid_max` of 32768. 3.7+ is
-  affected by none of these (it has at-fork hooks).
+  pid back once the pids wrap (a daemonized program's, after its launcher has exited) is not always told
+  from the importer. Depending on what was logged before the fork, its later warnings can wait as the
+  importer's do, and be lost if it ends in `os._exit` (a `socketserver.ForkingMixIn` child: 0 of 3 errors
+  kept in one measured case); or no flusher thread runs in it, so its records below WARNING wait for the
+  next warning, a record once `flush_interval` has passed, or the exit; and records the launcher still
+  held at the fork can be written again. At most one child per wrap: about once an hour for a daemon that
+  forks 10 children a second with a `pid_max` of 32768. A fork through `os.fork()` on 3.7+ is affected by
+  none of these (its at-fork hooks).
 - Why: 3.6 is past its end of life; the pid check covers batches and the flusher at one
   `os.getpid()` per record, and nothing in a handler can take back a lock a thread of the parent held.
 - Revisit when: 3.6 support ends, and the pid check can go.
