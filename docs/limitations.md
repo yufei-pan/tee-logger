@@ -2,31 +2,35 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
-### Frequent flushes make gzip and zstd logs larger
+### Frequent flushes make compressed logs larger
 - Kind: known limitation
-- What the operator sees: each flush of a compressed log is compressed on its own, so gzip and zstd no longer
-  use what earlier batches held. Measured on 60,000 log lines: no change for a log of INFO records, +2 - 5%
-  when one record in 100 is WARNING or higher (each of which flushes), +40 - 45% when one in 10 is, and three
-  times the size with `flush_interval=0`. xz and bz2 already finished a stream at every flush in 6.43 and are
-  unchanged. Records still waiting when the process forks are written just before the fork (Python 3.7 and
-  later; 3.6 has no at-fork hooks), so a program that forks often while records wait gets one more member
-  per fork: a gzip log 8.6 times the size for a loop that forks once per request and logs one INFO line
-  each (2,000 forks).
+- What the operator sees: each flush of a compressed log is compressed on its own (a gzip member, an xz or
+  bz2 stream, a zstd frame), so it does not use what earlier batches held, and carries a header of its own.
+  A log is written at most `flush_interval` seconds after a record, at once for a WARNING or higher when
+  none was written at once in the last `flush_interval` seconds, before a fork, and at exit. Measured on 48
+  short runs that append to one day's file, each logging 200 INFO and 50 ERROR lines (Python 3.11, bytes a
+  run): xz 1,347 (6.40, which wrote one stream a run: 1,110), bz2 1,478 (1,266), gzip 2,105 (4,300); 6.51,
+  which wrote each WARNING or higher at once, made 12,267, 12,785 and 10,044. A gzip log is three times the
+  size with `flush_interval=0`. Records still waiting when the process forks are written just before the
+  fork (Python 3.7 and later; 3.6 has no at-fork hooks), so a program that forks often while records wait
+  gets one more member per fork: a gzip log 8.6 times the size for a loop that forks once per request and
+  logs one INFO line each (2,000 forks).
 - Why: a whole gzip member (xz or bz2 stream, zstd frame) per flush is what keeps the file readable when a
   run is killed and the next one appends to the same day's file, when two processes write it, and after a
   short write on a full disk. A stream kept open across flushes cannot give that: 6.43's left the rest of the
   day unreadable in all three cases. The write before a fork keeps a daemon's first lines: its parent
   leaves with `os._exit`, and after the fork the records would otherwise be left to it, or written twice.
-- Revisit when: a program that warns often, or forks often, needs smaller gzip or zstd logs.
+- Revisit when: a program that forks often, or whose log is written often, needs smaller compressed logs.
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)". The fork part: 2026-10-28, the user
-  chose "Add it to the entry (Recommended)".
+  chose "Add it to the entry (Recommended)". A WARNING or higher written at once only when none was in the
+  last `flush_interval` seconds (6.52): 2026-12-03, the user chose "First error at once (Recommended)".
 
 ### A record or batch that cannot be written is lost
 - Kind: known limitation
 - What the operator sees: when a write fails (a full disk), what it held is dropped: in a compressed log
-  the batch, up to `flush_interval` seconds of records below WARNING, or a WARNING and the records before
-  it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each failed
-  write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
+  the batch, up to `flush_interval` seconds of records, or a WARNING written at once and the records
+  before it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each
+  failed write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
   readable and the next record starts a line of its own, and once space is freed later records are
   written as usual. 6.43 kept gzip and
   zstd data in the open stream, which then often could not be read past that point; it dropped xz and bz2
@@ -56,9 +60,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: when a compressed logger cannot start its background flusher (the process is at
   its thread limit, "can't start new thread"), one logging traceback reports it and no other start is tried.
-  Records then reach the disk on the next WARNING or higher, on the next record once `flush_interval` has
-  passed, and at exit, but not on a timer: if the process is then killed, the records logged since the last
-  write are lost. 6.43 tried again once per interval.
+  Records then reach the disk with a WARNING or higher written at once, on the next record once
+  `flush_interval` has passed, and at exit, but not on a timer: if the process is then killed, the records
+  logged since the last write are lost. 6.43 tried again once per interval.
 - Why: the retry took about 30 lines and its tests, for a process that is already out of threads.
 - Revisit when: someone hits it.
 - Approved: 2026-10-24, the user chose "Known limitation (Recommended)".
@@ -86,14 +90,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A forked child that leaves with os._exit or is killed loses its last records
 - Kind: known limitation
 - What the operator sees: a forked child that logs through a compressed logger loses the records it logged
-  since its last write (up to `flush_interval` seconds of records below WARNING) when it leaves with
-  `os._exit` (a child of a bare `os.fork()`) or is killed. That includes the workers a Pool's `terminate()`
+  since its last write (up to `flush_interval` seconds of records; its first WARNING or higher is written
+  at once) when it leaves with `os._exit` (a child of a bare `os.fork()`) or is killed. That includes the workers a Pool's `terminate()`
   kills, which is what `with Pool() as p:` does on exit: those that have not ended yet lose their unwritten
   records, whatever the start method. multiprocessing workers that end normally (a `Process`, or a Pool
   closed with `close()` and `join()`) write them through an exit finalizer, with `fork`, `forkserver` and
   `spawn` alike. On Python 3.12 and older such a worker runs its exit finalizers before it waits for its
-  own non-daemon threads, so what those threads log below WARNING after the worker's target has returned is
-  lost too. 6.43 lost all of these, and its fork children corrupted gzip and zstd logs.
+  own non-daemon threads, so what those threads log after the worker's target has returned is lost too,
+  but for a WARNING or higher written at once. 6.43 lost all of these, and its fork children corrupted gzip
+  and zstd logs.
 - Why: `os._exit` skips every exit hook, and `terminate()` sends SIGTERM. The only cure, writing every
   record of a worker at once, costs worker records 3 times the size with gzip or zstd, and about 1 ms of CPU
   and 8 - 11 times the size per record with xz or bz2.
@@ -126,10 +131,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   write the mark, so a later line starts with an invisible U+FEFF and `grep '^2026'` on the decoded log
   misses it. No record is lost. Forced with 2 and 8 processes released at once: a tenth to two fifths of new
   plain files, up to a fifth of gzip ones and a tenth of xz ones, varying with the load. A signal handler's
-  first record after midnight, below WARNING, that comes in the instant a compressed log looks at the new
-  day's file can leave that file with no mark, which Python then reads as `utf-16-le` (or `utf-32-le`), not
-  `utf-16` (forced only; a window of about a microsecond). 6.49's binary and compressed logs put a mark
-  before every record, and its text mode had the two-writer case too.
+  first record after midnight that is not written at once (below WARNING, or a later one of the interval),
+  coming in the instant a compressed log looks at the new day's file, can leave that file with no mark,
+  which Python then reads as `utf-16-le` (or `utf-32-le`), not `utf-16` (forced only; a window of about a
+  microsecond). 6.49's binary and compressed logs put a mark before every record, and its text mode had the
+  two-writer case too.
 - Why: the mark is written where the file is empty, and the look at the file and the write are two steps.
   Making them one needs a lock across processes that a signal handler could not take; writing the mark when
   the file is opened ends the missing mark but met 4 to 5 times as many doubled ones in compressed logs.

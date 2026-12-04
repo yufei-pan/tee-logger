@@ -1051,8 +1051,8 @@ class teeLogger:
             ``30``); a WARNING or higher is written at once when none was in the
             last ``flush_interval`` seconds. ``0`` writes every record, which
             compresses far worse, and ``float('inf')`` (or NaN) writes only on
-            each WARNING and above, once 1 MiB
-            of records is waiting, and at close and shutdown. It is taken as a
+            each WARNING and above, once 1 MiB of records is waiting, and at
+            close and shutdown. It is taken as a
             float, so a value ``float()`` refuses raises when a compressed log file
             will use it.
 
