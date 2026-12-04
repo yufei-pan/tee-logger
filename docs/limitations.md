@@ -179,12 +179,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A child that gets the importer's pid back is taken for the importer
 - Kind: deferred (6.53)
-- What the operator sees: a program that imports Tee_Logger and then daemonizes (the launcher exits) and
-  forks children: once the pids wrap, the child handed the launcher's old pid is taken for the importer,
-  so its warnings wait as the importer's do, where every other child writes each one at once. If it then
-  ends in `os._exit`, as a `socketserver.ForkingMixIn` child does, it can lose those not yet written; 6.51
-  wrote each at once. At most one child per pid wrap: with a `pid_max` of 32768, about once an hour for a
-  daemon that forks 10 children a second.
+- What the operator sees: in a program that imports Tee_Logger, then daemonizes (the launcher exits) and
+  forks children, the child handed the launcher's old pid once the pids wrap is taken for the importer: its
+  warnings wait as the importer's do, where every other child writes each one at once. If it then ends in
+  `os._exit`, as a `socketserver.ForkingMixIn` child does, it can lose those not yet written; 6.51 wrote
+  each at once. At most one child per pid wrap: with a `pid_max` of 32768, about once an hour for a daemon
+  that forks 10 children a second.
 - Why: a child is told by a pid other than the importer's, the one sign Python 3.6 gives (it has no
   at-fork hooks). On 3.7 and later an at-fork hook could mark the child instead.
 - Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
