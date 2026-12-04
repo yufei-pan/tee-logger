@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.52'
+version = '6.53'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -749,8 +749,14 @@ def _compressor(backend, level):
 _FLUSH_WAIT_MAX = 3600
 # Bytes of records held in memory at most, whatever the interval
 _FLUSH_BATCH_MAX = 1 << 20
-# The process that imported this module: one with another pid is a child forked from it (or from its children)
+# The process that imported this module: one with another pid is a child forked from it (or from its children).
+# None in such a child on Python 3.7+, set by the at-fork hook below, so a child handed the importer's pid back
+# once the pids wrap is still told from the importer (no pid equals None). 3.6 has no at-fork hooks.
 _IMPORT_PID = os.getpid()
+
+def _in_forked_child():
+    global _IMPORT_PID
+    _IMPORT_PID = None
 
 def _may_end_without_exit_hooks(pid):
     """True in a child forked after this module was imported (``pid`` is not the importer's) or
@@ -760,8 +766,8 @@ def _may_end_without_exit_hooks(pid):
     Pool's terminate() (the end of its ``with`` block) kills its workers. multiprocessing is read
     only where it is already imported, as a worker runs its code. Not detected: the importing
     process itself, unless it is a multiprocessing worker, ending in os._exit or an os.exec*
-    call; the child of a bare os.fork() made before the import (it is the importer); and a
-    child handed the importer's pid once the pids wrap.
+    call; the child of a bare os.fork() made before the import (it is the importer); and, on
+    Python 3.6 only (no at-fork hooks), a child handed the importer's pid once the pids wrap.
     """
     # the module's variable, not current_process(): while another thread imports the module,
     # the function is there before the variable is
@@ -803,9 +809,9 @@ class _CompressedFileHandler(_LogFileHandler):
         self._last_flush = time.monotonic()
         # when a WARNING or higher was last written at once; minus infinity: the next one is
         self._last_at_once = -math.inf
-        self._flusher_stop = None
-        # the flusher thread could not be started: no timer writes what waits
-        self._no_flusher = False
+        # the flusher thread and its stop event, set by the first record that waits; a thread that is not
+        # alive once its event is set (it could not be started) means no timer writes what waits
+        self._flusher = self._flusher_stop = None
         super().__init__(filename, 'ab')
         self.encoding = encoding
         self._pid = os.getpid()
@@ -814,7 +820,8 @@ class _CompressedFileHandler(_LogFileHandler):
     def _forked(self):
         """Start over in a forked child: what the parent buffered is the parent's to write,
         and its flusher thread is not running here. Told by the pid, as Python 3.6 runs no
-        at-fork hooks."""
+        at-fork hooks. _flusher keeps the parent's thread until a start here replaces it: it
+        is read only where _flusher_stop is set."""
         self._batch.clear()
         self._batch_size, self._flusher_stop = 0, None
         self._pid = os.getpid()
@@ -834,29 +841,29 @@ class _CompressedFileHandler(_LogFileHandler):
             # in the last flush_interval seconds: a killed run keeps its first error. Later ones wait for the
             # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
             # xz log was 11 to 12 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
-            # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
-            # started, from the record after the one that tried) and in a process that can end without exit
-            # hooks (a child forked after this module was imported, a multiprocessing worker): there, waiting
-            # kept 4 of 40 errors of bare fork children that left with os._exit (measured). See
-            # _may_end_without_exit_hooks for the processes it cannot tell.
+            # 6.51, where no timer writes what waits (an infinite or NaN interval; a flusher whose start was
+            # tried and whose thread is not alive, from the record after the one that tried) and in a process
+            # that can end without exit hooks (a child forked after this module was imported, a multiprocessing
+            # worker): there, waiting kept 4 of 40 errors of bare fork children that left with os._exit
+            # (measured). See _may_end_without_exit_hooks for the processes it cannot tell.
             at_once = record.levelno >= logging.WARNING and (
                 now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval)
-                or self._no_flusher or _may_end_without_exit_hooks(self._pid))
+                or (self._flusher_stop is not None and not self._flusher.is_alive())
+                or _may_end_without_exit_hooks(self._pid))
             if at_once:
                 self._last_at_once = now
             if at_once or self._batch_size >= _FLUSH_BATCH_MAX or now - self._last_flush >= self.flush_interval:
                 self.flush()
             elif self._flusher_stop is None and math.isfinite(self.flush_interval):
-                # set first: a thread that cannot be started is not tried again
-                self._flusher_stop = threading.Event()
-                thread = threading.Thread(target=self._flush_loop, args=(self._flusher_stop,),
-                                          name='teeLogger-flush')
-                thread.daemon = True
-                # until the thread runs: start() raises when the process is out of threads. The thread clears
-                # it too, for a start() that a signal handler's exception cut once the thread was running.
-                self._no_flusher = True
+                stop = threading.Event()
+                thread = threading.Thread(target=self._flush_loop, args=(stop,), name='teeLogger-flush', daemon=True)
+                # The thread before its stop event, so a record that finds the event (a signal handler's, during
+                # the start) finds the thread too. Once the event is set no start is tried again: a thread that
+                # could not be started (start() raises when the process is out of threads) is not alive. A start
+                # cut before that (a Ctrl-C in threading.Thread()) is tried by the next record that waits.
+                self._flusher = thread
+                self._flusher_stop = stop
                 thread.start()
-                self._no_flusher = False
         except RecursionError:  # See issue 36272
             raise
         except Exception:
@@ -929,7 +936,6 @@ class _CompressedFileHandler(_LogFileHandler):
             self.release()
 
     def _flush_loop(self, stop):
-        self._no_flusher = False  # running, also when an exception cut the start() in emit()
         while True:
             if self._batch:
                 timeout = self.flush_interval - (time.monotonic() - self._last_flush)
@@ -987,7 +993,7 @@ def _flush_at_worker_exit():
         _WORKER_EXIT_FLUSH = finalize(None, _flush_compressed_logs, exitpriority=-1)
 
 if hasattr(os, 'register_at_fork'):  # Python 3.7+
-    os.register_at_fork(before=_flush_compressed_logs)
+    os.register_at_fork(before=_flush_compressed_logs, after_in_child=_in_forked_child)
 if hasattr(sys.modules.get('multiprocessing.util'), 'register_after_fork'):
     # a worker importing this module while it starts (to unpickle its target) may log
     # nothing after its finalizers are cleared: register again once they are
