@@ -488,3 +488,78 @@ def test_a_bin_file_handler_of_ones_own_defaults_to_a_text_files_encoding(tmp_pa
         handler.close()
     monkeypatch.undo()
     assert path.read_bytes() == b"caf\xe9" + line_end
+
+
+# Where an object that logs from its __del__ is freed while the interpreter exits, after logging.shutdown has closed
+# the log file. "gc": a cycle, collected at exit before the modules go. "module": held by a module only sys.modules
+# holds, freed as exit empties sys.modules: an import fails then ("import of io halted", which 6.51's reopen met on
+# Python 3.11, the issue's case). "builtins": held by builtins, freed as exit puts the builtins back: the builtin
+# open() is gone then.
+_EXIT_HOLDERS = {
+    "gc": "gc.collect()\nobj.me = obj",  # (collected first: no collection of its own before exit)
+    "module": "sys.modules['exit_holder'] = types.ModuleType('exit_holder')\nsys.modules['exit_holder'].obj = obj",
+    "builtins": "builtins.exit_holder = obj",
+}
+_EXIT_KINDS = {"bin": {}, "text": {"binary_mode": False}, "gzip": {"in_place_compression": "gzip"},
+               "bz2": {"in_place_compression": "bz2"}, "xz": {"in_place_compression": "xz"},
+               "zstd": {"in_place_compression": "zstd"}}
+
+
+def _log_while_exiting(tmp_path, holder, kwargs, records, after_midnight=False):
+    """Run a program whose object logs ``records`` records from its __del__ as the interpreter exits.
+
+    Returns the finished process and the program's log files.
+    """
+    import subprocess
+
+    script = tmp_path / "exits.py"
+    script.write_text(
+        "import builtins, gc, sys, types\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
+        "from Tee_Logger import teeLogger\n"
+        f"tl = teeLogger(systemLogFileDir={str(tmp_path)!r}, programName='exits', suppressPrintout=True,\n"
+        f"               compressLogAfterMonths=0, deleteLogAfterYears=0, **{kwargs!r})\n"
+        "class LogsWhenFreed:\n"
+        "    def __init__(self):\n"
+        "        self.tl, self.finalizing = tl, sys.is_finalizing  # module globals may be gone at exit\n"
+        "    def __del__(self):\n"
+        f"        for i in range({records}):\n"
+        "            self.tl.info('freed %d, finalizing=%s' % (i, self.finalizing()))\n"
+        "obj = LogsWhenFreed()\n"
+        f"{_EXIT_HOLDERS[holder]}\n"
+        "del obj\n"
+        # the next record is the first after midnight
+        + ("tl._next_rollover = 0\n" if after_midnight else ""),
+        encoding="utf-8",
+    )
+    # 60 s: a run takes well under a second; the cap turns 6.51's hang (a thread started at exit, Python 3.8 to
+    # 3.11) into a failure
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    return proc, find_log_files(tmp_path / "exits_log")
+
+
+@pytest.mark.parametrize("holder", ["module", "builtins"])
+@pytest.mark.parametrize("kind", sorted(_EXIT_KINDS))
+def test_a_record_logged_while_python_exits_is_written_without_a_traceback(tmp_path, kind, holder):
+    # 6.51 reopened the closed file with os.fdopen, which imports io: "import of io halted" (or, later in the
+    # exit, "sys.meta_path is None"), a 45-line logging error on stderr, and the record lost. The first record
+    # reopens the closed file, the second finds it open.
+    if kind == "zstd":
+        pytest.importorskip("compression.zstd")
+    proc, files = _log_while_exiting(tmp_path, holder, _EXIT_KINDS[kind], records=2)
+    assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
+    assert len(files) == 1, files
+    text = read_log_text(files[0])
+    for i in range(2):
+        assert f"freed {i}, finalizing=True\n" in text, text
+
+
+@pytest.mark.parametrize("holder", ["gc", "module"])
+def test_the_first_record_after_midnight_logged_while_python_exits_stays_in_the_days_file(tmp_path, holder):
+    # 6.51 switched to the new day's file there: the switch's datetime import failed (the record lost, a
+    # traceback from the caller's __del__), or, earlier in the exit, the cleanup thread it started was
+    # refused ("Failed to start the cleanup", 3.12+) or waited for forever (3.8 to 3.11)
+    proc, files = _log_while_exiting(tmp_path, holder, {}, records=1, after_midnight=True)
+    assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
+    assert len(files) == 1, files
+    assert "freed 0, finalizing=True\n" in read_log_text(files[0])
