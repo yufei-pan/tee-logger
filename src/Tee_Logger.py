@@ -753,14 +753,19 @@ _FLUSH_BATCH_MAX = 1 << 20
 _IMPORT_PID = os.getpid()
 
 def _may_end_without_exit_hooks(pid):
-    """True in a forked child (``pid`` is not the importer's) or a multiprocessing worker.
+    """True in a child forked after this module was imported (``pid`` is not the importer's) or
+    a multiprocessing worker.
 
     Either can end without running exit hooks: a bare fork's child leaves with os._exit, and a
     Pool's terminate() (the end of its ``with`` block) kills its workers. multiprocessing is read
-    only where it is already imported, as a worker runs its code.
+    only where it is already imported, as a worker runs its code. Not detected: the importing
+    process itself ending in os._exit or an os.exec* call, and the child of a bare os.fork()
+    made before the import (it is the importer).
     """
-    current = getattr(sys.modules.get('multiprocessing.process'), 'current_process', None)
-    return pid != _IMPORT_PID or (current is not None and getattr(current(), '_parent_pid', None) is not None)
+    # the module's variable, not current_process(): while another thread imports the module,
+    # the function is there before the variable is
+    current = getattr(sys.modules.get('multiprocessing.process'), '_current_process', None)
+    return pid != _IMPORT_PID or getattr(current, '_parent_pid', None) is not None
 
 class _CompressedFileHandler(_LogFileHandler):
     """Write log records to a compressed file, in batches.
@@ -772,14 +777,14 @@ class _CompressedFileHandler(_LogFileHandler):
     same file leaves it readable.
 
     The batch is written when a WARNING or higher record is logged and none was
-    written at once in the last ``flush_interval`` seconds (every one in a forked
-    child or a multiprocessing worker, and where no flusher thread runs), once
-    ``flush_interval`` seconds have passed since the last write (checked on every
-    record, and by a background thread so a quiet tail still reaches the disk), once
-    it holds ``_FLUSH_BATCH_MAX`` bytes, and at close. ``flush_interval=0`` (or below)
-    writes every record; an infinite one (or NaN) never writes on a timer, runs no
-    thread, and writes every WARNING or higher at once. A batch that cannot be
-    written is dropped, and the failure reported.
+    written at once in the last ``flush_interval`` seconds (every one in a child
+    forked after this module was imported or a multiprocessing worker, and where no
+    flusher thread runs), once ``flush_interval`` seconds have passed since the last
+    write (checked on every record, and by a background thread so a quiet tail still
+    reaches the disk), once it holds ``_FLUSH_BATCH_MAX`` bytes, and at close.
+    ``flush_interval=0`` (or below) writes every record; an infinite one (or NaN)
+    never writes on a timer, runs no thread, and writes every WARNING or higher at
+    once. A batch that cannot be written is dropped, and the failure reported.
     """
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
@@ -828,8 +833,9 @@ class _CompressedFileHandler(_LogFileHandler):
             # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
             # xz log was 11 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
             # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
-            # started) and in a process that can end without exit hooks (a forked child, a multiprocessing
-            # worker): there, waiting kept 4 of 40 errors of bare fork children that left with os._exit (measured).
+            # started) and in a process that can end without exit hooks (a child forked after this module was
+            # imported, a multiprocessing worker): there, waiting kept 4 of 40 errors of bare fork children that
+            # left with os._exit (measured). See _may_end_without_exit_hooks for the processes it cannot tell.
             at_once = record.levelno >= logging.WARNING and (
                 now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval)
                 or self._no_flusher or _may_end_without_exit_hooks(self._pid))
@@ -843,7 +849,9 @@ class _CompressedFileHandler(_LogFileHandler):
                 thread = threading.Thread(target=self._flush_loop, args=(self._flusher_stop,),
                                           name='teeLogger-flush')
                 thread.daemon = True
-                self._no_flusher = True  # until start() returns: it raises when the process is out of threads
+                # until the thread runs: start() raises when the process is out of threads. The thread clears
+                # it too, for a start() that a signal handler's exception cut once the thread was running.
+                self._no_flusher = True
                 thread.start()
                 self._no_flusher = False
         except RecursionError:  # See issue 36272
@@ -918,6 +926,7 @@ class _CompressedFileHandler(_LogFileHandler):
             self.release()
 
     def _flush_loop(self, stop):
+        self._no_flusher = False  # running, also when an exception cut the start() in emit()
         while True:
             if self._batch:
                 timeout = self.flush_interval - (time.monotonic() - self._last_flush)
@@ -1022,10 +1031,11 @@ class teeLogger:
     In-place compressed logs are written to disk at most ``flush_interval``
     seconds after a record is logged, and at once for a WARNING or higher when
     none was written at once in the last ``flush_interval`` seconds (for every
-    one in a forked child or a multiprocessing worker), so a crash loses at most
-    that window of records and keeps the first error. Each write is
-    a whole gzip member (xz or bz2 stream, zstd frame), so the file stays
-    readable however its writers end, and readers see everything written so far.
+    one in a child forked after this module was imported or a multiprocessing
+    worker), so a crash loses at most that window of records and keeps the first
+    error. Each write is a whole gzip member (xz or bz2 stream, zstd frame), so the
+    file stays readable however its writers end, and readers see everything written
+    so far.
 
     Args:
         systemLogFileDir: Root directory for log folders. If it is not
@@ -1402,8 +1412,9 @@ class teeLogger:
         try:
             # Not a daemon, whatever thread starts it: interpreter exit waits for an archive in progress to finish.
             # Not for one an atexit callback's record starts at midnight (exit waited for threads before the
-            # callbacks): exit cuts it, leaving the day-folder in its .compressing-<pid> claim, which a later
-            # cleanup archives again once the claim is _STALE_SECONDS old. No log is lost.
+            # callbacks): exit cuts it, leaving the day-folder, logs intact, in its .compressing-<pid> claim. Once
+            # the claim is _STALE_SECONDS old, a later cleanup judges it by its day's age, as any day-folder:
+            # archived once past compressLogAfterMonths (deleted past deleteLogAfterYears).
             threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup', daemon=False).start()
         except Exception as e:  # out of threads: the next start or midnight tries again
             self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')

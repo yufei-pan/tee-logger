@@ -440,6 +440,23 @@ def test_a_record_logged_while_another_thread_imports_multiprocessing_util_is_wr
     assert "logged mid-import" in read_log_text(path)
 
 
+def test_a_warning_logged_while_another_thread_imports_multiprocessing_process_is_written(tmp_path, monkeypatch, capsys):
+    # current_process() is defined in that module before the variable it returns
+    import types
+
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=60)
+    partial = types.ModuleType("multiprocessing.process")
+    exec("def current_process():\n    return _current_process\n", partial.__dict__)
+    monkeypatch.setitem(sys.modules, "multiprocessing.process", partial)
+    tl.warning("written at once")
+    tl.warning("waits, logged mid-import")  # within the interval: asks whether this is a worker
+    path = Path(tl.logFileName)
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert "Logging error" not in capsys.readouterr().err
+    assert "waits, logged mid-import" in read_log_text(path)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork") or sys.version_info < (3, 7),
                     reason="needs os.fork, and at-fork hooks (3.6: a known limitation)")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -892,7 +909,7 @@ def test_a_zero_flush_interval_writes_every_record_at_once(tmp_path):
 
 def test_a_warning_that_waits_is_written_by_the_timer(tmp_path):
     # within flush_interval of the last one written at once, a WARNING waits as an INFO line does, and the
-    # flusher writes it at most flush_interval after the write before it. 5 s: only a stall that long between
+    # flusher writes it, due flush_interval after the write before it. 5 s: only a stall that long between
     # the second call and the look after it could let the timer write it first.
     tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=5)
     path = Path(tl.logFileName)
@@ -907,15 +924,16 @@ def test_a_warning_that_waits_is_written_by_the_timer(tmp_path):
 
 def test_a_warning_is_written_at_once_again_once_the_interval_has_passed_since_the_last_one_that_was(tmp_path):
     # the interval counts from the last WARNING written at once, not from the last WARNING: a program that
-    # warns every few seconds still gets one written at once each interval
-    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=2)
+    # warns every few seconds still gets one written at once each interval. 5 s, as in the test above: a
+    # stall of 4 s between error 2 and the look after it would let the timer write it first.
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=5)
     path = Path(tl.logFileName)
     tl.error("error 1")  # written at once
     time.sleep(1)
-    tl.error("error 2")  # waits: the timer writes it 2 s after the first
+    tl.error("error 2")  # waits: the timer writes it 5 s after the first
     assert "error 2" not in read_log_text(path)
-    assert _wait_for(lambda: "error 2" in read_log_text(path))
-    tl.error("error 3")  # 2 s since error 1 was written at once (the timer wrote error 2 just now): at once
+    assert _wait_for(lambda: "error 2" in read_log_text(path), timeout=15)  # due in 4 s, 11 s more for a loaded runner
+    tl.error("error 3")  # 5 s since error 1 was written at once (the timer wrote error 2 just now): at once
     assert "error 3" in read_log_text(path)
     close_tee_logger(tl)
 
@@ -975,6 +993,35 @@ def test_a_flusher_thread_that_cannot_be_started_is_not_tried_again(tmp_path, mo
     # neither a thread attempt nor a report per record, and no record lost
     assert len(attempts) == 1 and len(errors) == 1, (attempts, errors)
     assert "rec-0" in text and "rec-99" in text and "written\n" in text and "written too\n" in text, text
+
+
+def test_a_flusher_whose_start_an_exception_cut_still_times_the_warnings(tmp_path, monkeypatch):
+    # a signal handler's exception (Ctrl-C) can cut start() while it waits for the thread it started; the
+    # flusher runs all the same, so a WARNING within the interval of the last one written at once waits for it
+    real_start = threading.Thread.start
+
+    def start(thread):
+        real_start(thread)
+        if thread.name == "teeLogger-flush":
+            raise KeyboardInterrupt  # as a handler's, once the thread is running
+
+    path = tmp_path / "cut.log.gz"
+    handler = Tee_Logger._CompressedFileHandler(str(path), "gzip", flush_interval=60)
+    logger = logging.Logger("cut-start")
+    logger.addHandler(handler)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(KeyboardInterrupt):
+        logger.info("starts the flusher")
+    monkeypatch.undo()
+    try:
+        assert _wait_for(lambda: not handler._no_flusher), "the running flusher left the flag set"
+        logger.error("error 1")  # written at once
+        logger.error("error 2")  # waits for the flusher
+        text = read_log_text(path)
+    finally:
+        handler.close()
+    assert "starts the flusher" in text and "error 1" in text and "error 2" not in text, text
+    assert "error 2" in read_log_text(path)  # close writes it
 
 
 @pytest.mark.parametrize("interval, expected", [("30", 30.0), (decimal.Decimal("2"), 2.0), (fractions.Fraction(3, 2), 1.5)])
@@ -1378,7 +1425,7 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
     # is sent from inside it, the window the real one lands in.
     import types
 
-    armed, sent = [], []
+    armed, sent, opens = [], [], []
 
     class SignalingFileIO(io.FileIO):
         def write(self, data):
@@ -1387,7 +1434,8 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
                 os.kill(os.getpid(), signal.SIGUSR1)  # the handler runs before this write returns
             return super().write(data)
 
-    def open_(fd, *args):  # io.open(fd, 'ab', 0): a raw file, in text mode too
+    def open_(fd, *args, **kwargs):
+        opens.append((args, kwargs))
         return SignalingFileIO(fd, "w")  # the fd is already O_APPEND; "w" on an fd truncates nothing
 
     errors = io.StringIO()
@@ -1406,6 +1454,8 @@ def test_a_signal_handler_logging_during_a_plain_logs_write_keeps_its_record(tmp
         signal.signal(signal.SIGUSR1, old)
     close_tee_logger(tl)
     text = read_log_text(path)
+    # a raw file, in text mode too: 6.47's buffer and 6.48's text layer met the "reentrant call"
+    assert opens and all(o == (("ab", 0), {}) for o in opens), opens
     assert sent, "the record was not written inside the log call"
     assert not errors.getvalue(), errors.getvalue()
     for msg in ("main-thread", "from-signal-handler"):
