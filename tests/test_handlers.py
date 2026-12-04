@@ -533,8 +533,8 @@ def _log_while_exiting(tmp_path, holder, kwargs, records, after_midnight=False, 
         "obj = LogsWhenFreed()\n"
         f"{_EXIT_HOLDERS[holder]}\n"
         "del obj\n"
-        # the next record is the first after midnight
-        + ("tl._next_rollover = 0\n" if after_midnight else ""),
+        # the next record is the first after midnight (an attribute set under an old name would test nothing)
+        + ("assert hasattr(tl, '_next_rollover')\ntl._next_rollover = 0\n" if after_midnight else ""),
         encoding="utf-8",
     )
     # 60 s: a run takes well under a second; the cap turns 6.51's hang (a thread started at exit, Python 3.8 to
@@ -561,9 +561,10 @@ def test_a_record_logged_while_python_exits_is_written_without_a_traceback(tmp_p
 
 @pytest.mark.parametrize("holder", ["gc", "module"])
 def test_the_first_record_after_midnight_logged_while_python_exits_stays_in_the_days_file(tmp_path, holder):
-    # 6.51 switched to the new day's file there: the switch's datetime import failed (the record lost, a
-    # traceback from the caller's __del__), or, earlier in the exit, the cleanup thread it started was
-    # refused ("Failed to start the cleanup", 3.12+) or waited for forever (3.8 to 3.11)
+    # 6.51 switched to the new day's file there: the switch's date.timetuple() imports time, which failed
+    # ("import of time halted": the record lost, a traceback from the caller's __del__), or, earlier in the
+    # exit, the cleanup thread it started was refused ("Failed to start the cleanup", 3.12+) or waited for
+    # forever (3.8 to 3.11)
     proc, files = _log_while_exiting(tmp_path, holder, {}, records=1, after_midnight=True)
     assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
     assert len(files) == 1, files
