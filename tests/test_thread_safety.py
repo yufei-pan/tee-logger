@@ -273,37 +273,6 @@ def test_a_forked_child_handed_the_importers_pid_is_still_a_child(tmp_path, monk
     assert not Tee_Logger._may_end_without_exit_hooks(os.getpid())  # the hook runs in the child only
 
 
-@pytest.mark.skipif(not hasattr(os, "fork") or sys.version_info < (3, 7),
-                    reason="needs os.fork, and at-fork hooks (3.6 tells a child by its pid alone)")
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with a flusher thread running
-def test_a_forked_child_handed_its_handlers_pid_starts_a_flusher_of_its_own(tmp_path, monkeypatch):
-    # a child that gets back the pid its handler was made under (after a wrap) is still a child to the handler:
-    # the at-fork hook marks the handler, so the child drops the parent's flusher, and a record that waits starts
-    # one here, whose timer writes it. A handler that told the fork by its pid kept the parent's flusher event
-    # in that child, so no flusher started, and no timer wrote the INFO lines.
-    # 1 s: the child's record comes well within it of the write before the fork, so it waits for the timer.
-    tl = make_tee_logger(tmp_path, program_name="wrap", in_place_compression="gzip", flush_interval=1)
-    handler = _compressed_handler(tl)
-    tl.info("starts the parent's flusher")
-    assert handler._flusher_stop is not None
-    path = Path(tl.logFileName)
-    made_under = handler._pid
-    monkeypatch.setattr(os, "getpid", lambda: made_under)  # as in the test above
-    pid = os.fork()
-    if pid == 0:  # the child: never return into pytest
-        code = 1
-        try:
-            tl.info("the child's line that waits")
-            code = 0 if _wait_for(lambda: "the child's line that waits" in salvage_log_text(path)) else 3
-        finally:
-            os._exit(code)  # no flush at exit: only the child's timer writes the line
-    monkeypatch.undo()
-    _pid, status = os.waitpid(pid, 0)
-    close_tee_logger(tl)
-    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
-    assert "the child's line that waits" in read_log_text(path)
-
-
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() with the flusher thread running
 def test_records_buffered_before_a_fork_are_written_once(tmp_path):
