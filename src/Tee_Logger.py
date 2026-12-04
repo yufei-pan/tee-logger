@@ -759,12 +759,14 @@ class _CompressedFileHandler(_LogFileHandler):
     what was not yet written, and a later run or another process appending to the
     same file leaves it readable.
 
-    The batch is written when a WARNING or higher record is logged, once
-    ``flush_interval`` seconds have passed since the last write (checked on every
-    record, and by a background thread so a quiet tail still reaches the disk), once
-    it holds ``_FLUSH_BATCH_MAX`` bytes, and at close. ``flush_interval=0`` (or
-    below) writes every record; an infinite one never writes on a timer and runs no
-    thread. A batch that cannot be written is dropped, and the failure reported.
+    The batch is written when a WARNING or higher record is logged and none was
+    written at once in the last ``flush_interval`` seconds, once ``flush_interval``
+    seconds have passed since the last write (checked on every record, and by a
+    background thread so a quiet tail still reaches the disk), once it holds
+    ``_FLUSH_BATCH_MAX`` bytes, and at close. ``flush_interval=0`` (or below) writes
+    every record; an infinite one (or NaN) never writes on a timer, runs no thread,
+    and writes every WARNING or higher at once. A batch that cannot be written is
+    dropped, and the failure reported.
     """
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
@@ -779,6 +781,8 @@ class _CompressedFileHandler(_LogFileHandler):
         # next write, which costs one early or late write of a batch
         self._batch_size = 0
         self._last_flush = time.monotonic()
+        # when a WARNING or higher was last written at once; minus infinity: the next one is
+        self._last_at_once = -math.inf
         self._flusher_stop = None
         super().__init__(filename, 'ab')
         self.encoding = encoding
@@ -791,6 +795,7 @@ class _CompressedFileHandler(_LogFileHandler):
         at-fork hooks."""
         self._batch.clear()
         self._batch_size, self._flusher_stop = 0, None
+        self._last_at_once = -math.inf  # the child's own first WARNING is written at once
         self._pid = os.getpid()
 
     def emit(self, record):
@@ -803,8 +808,17 @@ class _CompressedFileHandler(_LogFileHandler):
             line = _format_for_stream(self, record)
             self._batch.append(line)
             self._batch_size += len(line)
-            if (record.levelno >= logging.WARNING or self._batch_size >= _FLUSH_BATCH_MAX
-                    or time.monotonic() - self._last_flush >= self.flush_interval):
+            now = time.monotonic()
+            # A WARNING or higher is written at once, with the records before it, when none was written at once
+            # in the last flush_interval seconds: a killed run keeps its first error. Later ones wait for the
+            # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
+            # xz log was 11 times 6.40's at 50 errors a run, measured). With no timer (an infinite or NaN
+            # interval) each one is written at once.
+            at_once = record.levelno >= logging.WARNING and (
+                now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval))
+            if at_once:
+                self._last_at_once = now
+            if at_once or self._batch_size >= _FLUSH_BATCH_MAX or now - self._last_flush >= self.flush_interval:
                 self.flush()
             elif self._flusher_stop is None and math.isfinite(self.flush_interval):
                 # set first: a thread that cannot be started is not tried again
@@ -987,8 +1001,9 @@ class teeLogger:
     banner, fallbacks, cleanup failures) go to stderr.
 
     In-place compressed logs are written to disk at most ``flush_interval``
-    seconds after a record is logged, and immediately for WARNING and above,
-    so a crash loses at most that window of lower-level records. Each write is
+    seconds after a record is logged, and at once for a WARNING or higher when
+    none was written at once in the last ``flush_interval`` seconds, so a crash
+    loses at most that window of records and keeps the first error. Each write is
     a whole gzip member (xz or bz2 stream, zstd frame), so the file stays
     readable however its writers end, and readers see everything written so far.
 
@@ -1033,8 +1048,10 @@ class teeLogger:
             text file does: the platform's line ends, and a record the encoding cannot
             hold is dropped with a logging error. Compressed logs are always binary.
         flush_interval: Seconds between writes of compressed logs (default
-            ``30``); ``0`` writes every record, which compresses far worse, and
-            ``float('inf')`` (or NaN) writes only on WARNING and above, once 1 MiB
+            ``30``); a WARNING or higher is written at once when none was in the
+            last ``flush_interval`` seconds. ``0`` writes every record, which
+            compresses far worse, and ``float('inf')`` (or NaN) writes only on
+            each WARNING and above, once 1 MiB
             of records is waiting, and at close and shutdown. It is taken as a
             float, so a value ``float()`` refuses raises when a compressed log file
             will use it.
