@@ -5,8 +5,10 @@ agreed behaviour here. For the full story of a line, find the entry with the sam
 `lessons-full.md`.
 
 When one has to change, add the full entry to `lessons-full.md` and one line here, newest last, in the
-same commit as the change. Keep this file under 20 KB: at the cap, merge lines before adding.
+same commit as the change. Never merge lines to save space; before this file passes 80 KB (what one
+Claude Code read returns, measured 2026-11-15), ask the user.
 
 - **2026-10-29 tee-logger: Compressed log handlers**: anything appended to a shared file must be self-contained per write; expose the configuration (a backend name), not the classes behind it.
 - **2026-11-25 tee-logger: Byte order marks**: what an encoding writes once per text (a byte order mark) belongs to the file: encode each record without it and write it where the file is empty; in a compressed file only in the first member, as readers join the members into one text.
 - **2026-11-25 tee-logger: An unknown encoding**: check a setting where it is given, before the steps that use it, so a fallback meant for a step's own failure never runs for one no retry of the step can fix: report it once and go on with the default; an attribute a caller reads back holds the value in use, not the text given.
+- **2026-12-03 tee-logger: Warnings written at once**: a rule that writes at once per event pays a whole write per event; where a write has a fixed cost, bound the writes made at once by time (the first event of an interval in which none was written at once, the rest with the next batch) and promise the evidence that keeps, not every event; first count the normal ends that skip exit hooks, keep writing each event at once in the processes you can tell may end that way, and say which you cannot tell.

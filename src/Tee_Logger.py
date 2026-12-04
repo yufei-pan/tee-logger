@@ -33,6 +33,7 @@ import base64
 import math
 import functools
 import importlib
+import io
 import shutil
 import stat
 import tarfile
@@ -41,9 +42,10 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import weakref
 
-version = '6.51'
+version = '6.52'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -563,7 +565,10 @@ def _open_append_nofollow(path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path} is not a regular file')
-        return os.fdopen(fd, 'ab', 0)
+        # io.open through this module's own name, as os.fdopen does after an `import io`: a record logged from
+        # a __del__ while the interpreter exits (after logging.shutdown closed the file) reopens it, and by
+        # then an import fails ("import of io halted"), and later the builtin open() is gone too
+        return io.open(fd, 'ab', 0)
     except BaseException:
         os.close(fd)
         raise
@@ -744,6 +749,24 @@ def _compressor(backend, level):
 _FLUSH_WAIT_MAX = 3600
 # Bytes of records held in memory at most, whatever the interval
 _FLUSH_BATCH_MAX = 1 << 20
+# The process that imported this module: one with another pid is a child forked from it (or from its children)
+_IMPORT_PID = os.getpid()
+
+def _may_end_without_exit_hooks(pid):
+    """True in a child forked after this module was imported (``pid`` is not the importer's) or
+    a multiprocessing worker.
+
+    Either can end without running exit hooks: a bare fork's child leaves with os._exit, and a
+    Pool's terminate() (the end of its ``with`` block) kills its workers. multiprocessing is read
+    only where it is already imported, as a worker runs its code. Not detected: the importing
+    process itself, unless it is a multiprocessing worker, ending in os._exit or an os.exec*
+    call; the child of a bare os.fork() made before the import (it is the importer); and a
+    child handed the importer's pid once the pids wrap.
+    """
+    # the module's variable, not current_process(): while another thread imports the module,
+    # the function is there before the variable is
+    current = getattr(sys.modules.get('multiprocessing.process'), '_current_process', None)
+    return pid != _IMPORT_PID or getattr(current, '_parent_pid', None) is not None
 
 class _CompressedFileHandler(_LogFileHandler):
     """Write log records to a compressed file, in batches.
@@ -754,12 +777,16 @@ class _CompressedFileHandler(_LogFileHandler):
     what was not yet written, and a later run or another process appending to the
     same file leaves it readable.
 
-    The batch is written when a WARNING or higher record is logged, once
-    ``flush_interval`` seconds have passed since the last write (checked on every
-    record, and by a background thread so a quiet tail still reaches the disk), once
-    it holds ``_FLUSH_BATCH_MAX`` bytes, and at close. ``flush_interval=0`` (or
-    below) writes every record; an infinite one never writes on a timer and runs no
-    thread. A batch that cannot be written is dropped, and the failure reported.
+    The batch is written when a WARNING or higher record is logged and none was
+    written at once in the last ``flush_interval`` seconds (every one in a child
+    forked after this module was imported or a multiprocessing worker, and where the
+    flusher thread could not be started, from the record after the one that tried),
+    once ``flush_interval`` seconds have passed since the last write (checked on
+    every record, and by a background thread so a quiet tail still reaches the
+    disk), once it holds ``_FLUSH_BATCH_MAX`` bytes, and at close.
+    ``flush_interval=0`` (or below) writes every record; an infinite one (or NaN)
+    never writes on a timer, runs no thread, and writes every WARNING or higher at
+    once. A batch that cannot be written is dropped, and the failure reported.
     """
 
     def __init__(self, filename, backend, level=None, flush_interval=30, encoding='utf-8'):
@@ -774,7 +801,11 @@ class _CompressedFileHandler(_LogFileHandler):
         # next write, which costs one early or late write of a batch
         self._batch_size = 0
         self._last_flush = time.monotonic()
+        # when a WARNING or higher was last written at once; minus infinity: the next one is
+        self._last_at_once = -math.inf
         self._flusher_stop = None
+        # the flusher thread could not be started: no timer writes what waits
+        self._no_flusher = False
         super().__init__(filename, 'ab')
         self.encoding = encoding
         self._pid = os.getpid()
@@ -798,8 +829,22 @@ class _CompressedFileHandler(_LogFileHandler):
             line = _format_for_stream(self, record)
             self._batch.append(line)
             self._batch_size += len(line)
-            if (record.levelno >= logging.WARNING or self._batch_size >= _FLUSH_BATCH_MAX
-                    or time.monotonic() - self._last_flush >= self.flush_interval):
+            now = time.monotonic()
+            # A WARNING or higher is written at once, with the records before it, when none was written at once
+            # in the last flush_interval seconds: a killed run keeps its first error. Later ones wait for the
+            # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
+            # xz log was 11 to 12 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
+            # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
+            # started, from the record after the one that tried) and in a process that can end without exit
+            # hooks (a child forked after this module was imported, a multiprocessing worker): there, waiting
+            # kept 4 of 40 errors of bare fork children that left with os._exit (measured). See
+            # _may_end_without_exit_hooks for the processes it cannot tell.
+            at_once = record.levelno >= logging.WARNING and (
+                now - self._last_at_once >= self.flush_interval or not math.isfinite(self.flush_interval)
+                or self._no_flusher or _may_end_without_exit_hooks(self._pid))
+            if at_once:
+                self._last_at_once = now
+            if at_once or self._batch_size >= _FLUSH_BATCH_MAX or now - self._last_flush >= self.flush_interval:
                 self.flush()
             elif self._flusher_stop is None and math.isfinite(self.flush_interval):
                 # set first: a thread that cannot be started is not tried again
@@ -807,7 +852,11 @@ class _CompressedFileHandler(_LogFileHandler):
                 thread = threading.Thread(target=self._flush_loop, args=(self._flusher_stop,),
                                           name='teeLogger-flush')
                 thread.daemon = True
+                # until the thread runs: start() raises when the process is out of threads. The thread clears
+                # it too, for a start() that a signal handler's exception cut once the thread was running.
+                self._no_flusher = True
                 thread.start()
+                self._no_flusher = False
         except RecursionError:  # See issue 36272
             raise
         except Exception:
@@ -870,8 +919,8 @@ class _CompressedFileHandler(_LogFileHandler):
                 # A Ctrl-C, or a signal handler's sys.exit(), on the main thread: put the records
                 # back in front, in order, so the flush at exit writes them; a record a handler
                 # logged meanwhile and left waiting stays behind them (one it wrote itself, a
-                # WARNING, is already in the file). Not once the write has started, so a
-                # batch it put on disk is not written again.
+                # WARNING written at once, is already in the file). Not once the write has
+                # started, so a batch it put on disk is not written again.
                 if not writing:
                     self._batch.extendleft(reversed(batch))
                     self._batch_size += sum(map(len, batch))
@@ -880,6 +929,7 @@ class _CompressedFileHandler(_LogFileHandler):
             self.release()
 
     def _flush_loop(self, stop):
+        self._no_flusher = False  # running, also when an exception cut the start() in emit()
         while True:
             if self._batch:
                 timeout = self.flush_interval - (time.monotonic() - self._last_flush)
@@ -960,7 +1010,6 @@ def _with_exception_summary(msg):
     exc_type, exc_value = sys.exc_info()[:2]
     if exc_type is None:
         return str(msg)
-    import traceback
     return f'{msg}: {traceback.format_exception_only(exc_type, exc_value)[-1].strip()}'
 
 class teeLogger:
@@ -983,10 +1032,13 @@ class teeLogger:
     banner, fallbacks, cleanup failures) go to stderr.
 
     In-place compressed logs are written to disk at most ``flush_interval``
-    seconds after a record is logged, and immediately for WARNING and above,
-    so a crash loses at most that window of lower-level records. Each write is
-    a whole gzip member (xz or bz2 stream, zstd frame), so the file stays
-    readable however its writers end, and readers see everything written so far.
+    seconds after a record is logged, and at once for a WARNING or higher when
+    none was written at once in the last ``flush_interval`` seconds (for every
+    one in a child forked after this module was imported or a multiprocessing
+    worker), so a crash loses at most that window of records and keeps the first
+    error. Each write is a whole gzip member (xz or bz2 stream, zstd frame), so the
+    file stays readable however its writers end, and readers see everything written
+    so far.
 
     Args:
         systemLogFileDir: Root directory for log folders. If it is not
@@ -1029,11 +1081,12 @@ class teeLogger:
             text file does: the platform's line ends, and a record the encoding cannot
             hold is dropped with a logging error. Compressed logs are always binary.
         flush_interval: Seconds between writes of compressed logs (default
-            ``30``); ``0`` writes every record, which compresses far worse, and
-            ``float('inf')`` (or NaN) writes only on WARNING and above, once 1 MiB
-            of records is waiting, and at close and shutdown. It is taken as a
-            float, so a value ``float()`` refuses raises when a compressed log file
-            will use it.
+            ``30``); a WARNING or higher is written at once when none was written
+            at once in the last ``flush_interval`` seconds. ``0`` writes every
+            record, which compresses far worse, and ``float('inf')`` (or NaN)
+            writes only on each WARNING and above, once 1 MiB of records is
+            waiting, and at close and shutdown. It is taken as a float, so a
+            value ``float()`` refuses raises when a compressed log file will use it.
 
     Examples:
         >>> tl = teeLogger(noLog=True, suppressPrintout=True, programName='doctest')
@@ -1238,7 +1291,11 @@ class teeLogger:
     def _switch_day(self, record):
         """The log file handler's filter: switch to the new day's file once midnight passed,
         and give a record from the stdlib logger the caller field the log line shows."""
-        if time.time() >= self._next_rollover:
+        # Not while the interpreter is finalizing (a __del__'s record): the switch's date.timetuple() imports time,
+        # which fails by then ("import of time halted"), and the cleanup thread it starts is refused (3.12+) or
+        # waited for forever (3.8 to 3.11). Every record then goes to the file in use, past midnight too; the
+        # next start begins the new day's. An atexit callback runs before that point, so its record switches.
+        if time.time() >= self._next_rollover and not sys.is_finalizing():
             self._rollover()
         if not hasattr(record, 'callerFileLocation'):  # 6.47 dropped such a record with a logging error
             record.callerFileLocation = abbreviate_filename(record.filename, record.lineno,
@@ -1357,6 +1414,10 @@ class teeLogger:
         """
         try:
             # Not a daemon, whatever thread starts it: interpreter exit waits for an archive in progress to finish.
+            # Not for one an atexit callback's record starts at midnight (exit waited for threads before the
+            # callbacks): exit cuts it, leaving the day-folder, logs intact, in its .compressing-<pid> claim. Once
+            # the claim is _STALE_SECONDS old, a later cleanup judges it by its day's age, as any day-folder:
+            # archived once past compressLogAfterMonths (deleted past deleteLogAfterYears).
             threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup', daemon=False).start()
         except Exception as e:  # out of threads: the next start or midnight tries again
             self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')

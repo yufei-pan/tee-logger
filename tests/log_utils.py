@@ -104,6 +104,20 @@ def _new_decompressor(name: str):
     return None
 
 
+def count_members(path: Path) -> int:
+    """The number of compressed members in a log (gzip members, xz or bz2 streams, zstd frames), all whole."""
+    path = Path(path)
+    data = path.read_bytes()
+    count = 0
+    while data:
+        d = _new_decompressor(path.name)
+        d.decompress(data)
+        assert d.eof, f"{path.name} ends in a partial member, after {count} whole ones"
+        data = d.unused_data
+        count += 1
+    return count
+
+
 def salvage_log_text(path: Path) -> str:
     """Decompress everything readable from a log a crashed process left behind.
 
