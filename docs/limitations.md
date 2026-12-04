@@ -61,8 +61,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the batch, up to `flush_interval` seconds of records, or a WARNING written at once and the records
   before it; in a plain (uncompressed) log, the record (binary logs from 6.48, text mode from 6.49). Each
   failed write prints a logging error on stderr, at exit too. A partial write is cut back, so the file stays
-  readable and the next record starts a line of its own, and once space is freed later records are
-  written as usual. 6.43 kept gzip and
+  readable and the next record starts a line of its own (with several very fast writers, see the next
+  entry), and once space is freed later records are written as usual. 6.43 kept gzip and
   zstd data in the open stream, which then often could not be read past that point; it dropped xz and bz2
   batches as now, and said nothing when that happened at exit. A plain log up to 6.47 kept the first 4 KiB
   of such records (128 KiB on Python 3.14) in its file's buffer and wrote them once the disk had room, and
@@ -77,23 +77,31 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the approved entry for compressed logs is widened to plain logs."
 
 ### On a full disk, a write's cut can damage or remove another process's write
-- Kind: deferred (6.54)
-- What the operator sees: when a write comes up short (a full disk), it is cut back by what it wrote. If
-  another process writes the same log in the instant between the short write and the cut (room freed on
-  the disk just then), the cut can take the other's bytes. A child forked after Tee_Logger was imported (a
-  fork-started multiprocessing worker too) shares its parent's open file and its offset, so the cut takes
-  the end of the other's member (or line) and leaves part of this one: a compressed log cannot be read
-  past that point, and a plain log gets part of this line followed by the other's line cut short. Two
-  processes that open the same log on their own (two runs of one program, the same day) can lose the
-  other's whole member or line instead, with the file still readable. The partial member was forced in a
-  test and the whole-member loss is read from the code; neither was seen in a real run, and 6.52 has the
-  same cut.
-- Why: append mode puts each write at the end of the file, but the cut cannot tell the other's bytes
-  from its own once both are written.
-- Plan: hold an exclusive lock on the file across each write and its cut (measured for cost first); a cut
-  taken from the size before the write, or a forked process's own open of the file, would end the partial
-  member but not the loss of the other's whole write.
-- Revisit when: 6.54.
+- Kind: known limitation
+- What the operator sees: only while a disk is full and several processes write the same log very fast.
+  A write that comes up short is cut back by what it wrote. If another process writes the same log in the
+  instant between the short write and the cut (room freed on the disk just then), the cut can take the
+  other's bytes. A child forked after Tee_Logger was imported (a fork-started multiprocessing worker too)
+  shares its parent's open file and its offset, so the cut takes the end of the other's member (or line)
+  and leaves part of this one: a compressed log cannot be read past that point, and a plain log gets part
+  of this line followed by the other's line cut short. Two processes that open the same log on their own
+  (two runs of one program, the same day) can lose the other's whole member or line, with no error for
+  it; and two cuts in turn can leave NUL bytes in the file, where a compressed log's readers stop.
+  Measured on a full 64 MB tmpfs with 3 processes: at about 900 records a second per process, no damage
+  and 1 record lost with no error in 400,000 short writes; at about 5,000 a second, a forked writer's gzip
+  log unreadable and 76 damaged plain lines. A compressed log at the default `flush_interval` writes
+  about a member every 30 s per process. 6.52 and 6.53 have the same cut.
+- Why: the cut is needed (without it a partial member stops every reader, with one writer too), and no
+  cut without a lock was safe: cutting back to the size seen before the write, or a forked child's own
+  open of the file, each damaged or lost records in forced runs. Only an exclusive `lockf` across each
+  write and its cut was clean (`flock` does not order a parent and its forked child, which share the open
+  file); it makes each plain record 6 to 8% slower on a local disk, lets every writer of a log wait behind
+  one stopped inside its write, is not measured on NFS or Lustre, and Windows has no `fcntl`.
+- Revisit when: someone finds a log damaged, or records missing with no error, after a full disk.
+- Approved: 2026-12-04, the user chose "Known limitation (Recommended)": "No code change; the docs say
+  what can happen on a full disk with several very fast writers." It leaves this case against the letter
+  of the picks of 2026-10-24 ("Whole members (Recommended)") and 2026-11-30 ("Whole or absent
+  (Recommended)").
 
 ### binary_mode=False does not apply to compressed logs
 - Kind: known limitation
