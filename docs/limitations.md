@@ -37,7 +37,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `flush_interval` makes fewer members.
 - Why: a whole gzip member (xz or bz2 stream, zstd frame) per flush is what keeps the file readable when a
   run is killed and the next one appends to the same day's file, when two processes write it, and after a
-  short write on a full disk. A stream kept open across flushes cannot give that: 6.43's left the rest of the
+  short write on a full disk (by one writer: for several fast ones, see "On a full disk, a write's cut can
+  damage or remove another process's write" below). A stream kept open across flushes cannot give that: 6.43's left the rest of the
   day unreadable in all three cases. The write before a fork keeps a daemon's first lines: its parent
   leaves with `os._exit`, and after the fork the records would otherwise be left to it, or written twice.
 - Revisit when: a program that forks often, or whose log is written often, needs smaller compressed logs.
@@ -78,14 +79,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a full disk, a write's cut can damage or remove another process's write
 - Kind: known limitation
-- What the operator sees: only while a disk is full and several processes write the same log very fast.
+- What the operator sees: only while a disk is full and several processes write the same log fast.
   A write that comes up short is cut back by what it wrote. If another process writes the same log in the
   instant between the short write and the cut (room freed on the disk just then), the cut can take the
   other's bytes. A child forked after its parent opened the log (a fork-started multiprocessing worker
   too) shares its parent's open file and its offset, so the cut takes the end of the other's member (or
   line) and leaves part of this one: a compressed log cannot be read past that point, and a plain log gets
   part of this line followed by the other's line cut short. Two processes that open the same log on their
-  own (two runs of one program, the same day) can lose the other's whole member or line, with no error
+  own (two runs of one program writing the same day's compressed log) can lose the other's whole member or line, with no error
   for it; and two cuts in turn can leave NUL bytes in the file, where `zcat` can stop.
   Measured on a full 64 MB tmpfs with 3 processes, the gzip logs written a member per record
   (`flush_interval=0`): at about 900 records a second per process, no damage and 1 record lost with no
@@ -95,8 +96,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   one per WARNING or higher in a forked child or a multiprocessing worker. Compressed logs have had this
   cut since 6.44, plain logs since 6.48 (text mode since 6.49).
 - Why: the cut is needed (without it a partial member stops every reader, with one writer too), and no
-  cut without a lock was safe: cutting back to the size seen before the write, or a forked child's own
-  open of the file, each damaged or lost records in forced runs. Only an exclusive `lockf` across each
+  cut without a lock was safe: cutting back to the size seen before the write damaged or lost records in
+  forced runs, and two separate opens of the file (what a forked child's own open would give) lost them. Only an exclusive `lockf` across each
   write and its cut was clean (`flock` does not order a parent and its forked child, which share the open
   file); it makes each plain record 6 to 8% slower on a local disk, lets every writer of a log wait behind
   one stopped inside its write, is not measured on NFS or Lustre, and Windows has no `fcntl`.

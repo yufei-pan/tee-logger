@@ -52,7 +52,7 @@ So if the process is killed (OOM, `SIGKILL`, a `SIGTERM` it has no handler for, 
 Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 
 - Each batch is compressed on its own, so frequent writes make a log larger: short runs that log 50 errors each make an xz log 1.2 to 1.3 times 6.40's (6.51: 11 to 12 times), or 1.6 times with the errors spread over a minute; a child forked after Tee_Logger was imported or a multiprocessing worker, which write each one at once, still makes 6.51's size. `flush_interval=0`, a member per record, makes a gzip log 4 to 19 times the size and an xz log 6 to 118 times (measured on 60,000 lines, from varied to alike). Waiting records are written before each fork (Python 3.7+), which adds a member per fork.
-- A record or batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr. With several processes writing one log thousands of times a second while the disk is full, cutting back a partial write can also damage the log or remove another process's records with no error.
+- A record or batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr. With several processes each writing one log hundreds of times a second or more while the disk is full, cutting back a partial write can also damage the log or remove another process's records with no error.
 - `binary_mode=False` does not apply to compressed logs.
 - If the background flusher cannot be started (the process is out of threads), it is not tried again; records then reach disk on `WARNING` and above, on a later record, and at exit.
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
