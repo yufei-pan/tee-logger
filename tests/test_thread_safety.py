@@ -1077,6 +1077,35 @@ def test_a_flusher_start_cut_before_its_thread_was_made_is_tried_again(tmp_path,
     assert "tries the start" in read_log_text(path)
 
 
+@pytest.mark.parametrize("inside", ["Event", "Thread"])
+def test_a_record_logged_inside_the_flusher_start_leaves_one_flusher(tmp_path, monkeypatch, inside):
+    # a signal handler's record that waits, logged while the first record that waits makes the flusher's stop
+    # event or thread, finds no flusher yet and starts one: the record it interrupted starts none after it.
+    # 6.52 started a second one from inside threading.Event(), which close() did not stop.
+    cls = getattr(threading, inside)
+    real_init = cls.__init__
+    fired = []
+
+    def init(obj, *args, **kwargs):
+        real_init(obj, *args, **kwargs)
+        if not fired and (inside == "Event" or obj.name == "teeLogger-flush"):
+            fired.append(obj)
+            logger.info("logged inside the start")  # waits, as a handler's INFO line would
+
+    handler = Tee_Logger._CompressedFileHandler(str(tmp_path / "nested.log.gz"), "gzip", flush_interval=60)
+    logger = logging.Logger("nested-start")
+    logger.addHandler(handler)
+    before = set(threading.enumerate())
+    monkeypatch.setattr(cls, "__init__", init)
+    logger.info("the first record that waits")
+    monkeypatch.undo()
+    flushers = [t for t in threading.enumerate() if t not in before and t.name == "teeLogger-flush"]
+    handler.close()
+    assert fired and len(flushers) == 1, flushers
+    flushers[0].join(5)
+    assert not flushers[0].is_alive()  # close() stopped it
+
+
 _NPROC_SCRIPT = """
 import os, resource, sys, threading
 sys.path[:0] = [SRC, TESTS]

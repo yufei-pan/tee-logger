@@ -857,13 +857,15 @@ class _CompressedFileHandler(_LogFileHandler):
             elif self._flusher_stop is None and math.isfinite(self.flush_interval):
                 stop = threading.Event()
                 thread = threading.Thread(target=self._flush_loop, args=(stop,), name='teeLogger-flush', daemon=True)
-                # The thread before its stop event, so a record that finds the event (a signal handler's, during
-                # the start) finds the thread too. Once the event is set no start is tried again: a thread that
-                # could not be started (start() raises when the process is out of threads) is not alive. A start
-                # cut before that (a Ctrl-C in threading.Thread()) is tried by the next record that waits.
-                self._flusher = thread
-                self._flusher_stop = stop
-                thread.start()
+                # Looked at again: a record logged inside those two calls (a signal handler's) may have started
+                # one, and a second would outlive close(). The thread before its stop event, so a record that
+                # finds the event finds the thread too. Once the event is set no start is tried again: a thread
+                # that could not be started (start() raises when the process is out of threads) is not alive. A
+                # start cut before that (a Ctrl-C in threading.Thread()) is tried by the next record that waits.
+                if self._flusher_stop is None:
+                    self._flusher = thread
+                    self._flusher_stop = stop
+                    thread.start()
         except RecursionError:  # See issue 36272
             raise
         except Exception:
