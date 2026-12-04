@@ -759,8 +759,9 @@ def _may_end_without_exit_hooks(pid):
     Either can end without running exit hooks: a bare fork's child leaves with os._exit, and a
     Pool's terminate() (the end of its ``with`` block) kills its workers. multiprocessing is read
     only where it is already imported, as a worker runs its code. Not detected: the importing
-    process itself ending in os._exit or an os.exec* call, and the child of a bare os.fork()
-    made before the import (it is the importer).
+    process itself, unless it is a multiprocessing worker, ending in os._exit or an os.exec*
+    call; the child of a bare os.fork() made before the import (it is the importer); and a
+    child handed the importer's pid once the pids wrap.
     """
     # the module's variable, not current_process(): while another thread imports the module,
     # the function is there before the variable is
@@ -831,7 +832,7 @@ class _CompressedFileHandler(_LogFileHandler):
             # A WARNING or higher is written at once, with the records before it, when none was written at once
             # in the last flush_interval seconds: a killed run keeps its first error. Later ones wait for the
             # timer as other records do, so many errors cost a member or two an interval, not one each (6.51's
-            # xz log was 11 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
+            # xz log was 12 times 6.40's at 50 errors a run, measured). Each one is written at once, as in
             # 6.51, where no timer writes what waits (an infinite or NaN interval, a flusher that could not be
             # started) and in a process that can end without exit hooks (a child forked after this module was
             # imported, a multiprocessing worker): there, waiting kept 4 of 40 errors of bare fork children that

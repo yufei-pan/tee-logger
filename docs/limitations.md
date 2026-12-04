@@ -7,32 +7,36 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: each flush of a compressed log is compressed on its own (a gzip member, an xz or
   bz2 stream, a zstd frame), so it does not use what earlier batches held, and carries a header of its own.
   A log is written at most `flush_interval` seconds after a record, at once for a WARNING or higher when
-  none was written at once in the last `flush_interval` seconds (for each one in a child forked after
-  Tee_Logger was imported, a multiprocessing worker, where the flusher thread could not be started, and
-  with an infinite or NaN interval), before a fork, and at exit. So a run that is killed, or that ends in
-  `os._exit` or an `os.exec*` call (which run no exit hook either; see the entry on them below), keeps its
-  first warning or error and everything before it, but can lose what followed within `flush_interval`
-  seconds, warnings and errors included. Measured on 48 short runs that append to one day's file, each
-  logging 200 INFO and 50 ERROR lines (Python 3.11, bytes a run with xz, bz2 and gzip): 6.52 made 1,347,
-  1,478 and 2,105; 6.40, which wrote one stream a run, 1,110, 1,266 and 4,300; 6.51, which wrote each
-  WARNING or higher at once, 12,267, 12,785 and 10,044. With `flush_interval=0` each record is a member of
-  its own: on 60,000 lines logged by one process, a gzip log is 4 to 19 times as large as with the default
-  30 s and an xz log 6 to 118 times (lines that each hold a random id, and lines alike but for a counter;
-  Python 3.11 and 3.14), and xz takes about 0.24 ms of CPU a record, 20 to 35 times as much as with the
-  default 30 s. Records still waiting when the process forks are written just before the fork (Python 3.7
-  and later; 3.6 has no at-fork hooks), so a program that forks often while records wait gets one more
-  member per fork: a gzip log 8.6 times the size for a loop that forks once per request and logs one INFO
-  line each (2,000 forks).
+  none was written at once in the last `flush_interval` seconds (for each one, as 6.51 did, in a child
+  forked after Tee_Logger was imported, a multiprocessing worker, where the flusher thread could not be
+  started, and with an infinite or NaN interval), before a fork, and at exit. So a run that is killed, or
+  that ends in `os._exit` or an `os.exec*` call (which run no exit hook either; see the entry on them
+  below), keeps its first warning or error and everything before it, but can lose what was not yet written
+  when it ended: at most its last `flush_interval` seconds of records, warnings and errors that did not go
+  at once included. Measured on 48 short runs that append to one day's file, each logging 200 INFO and 50
+  ERROR lines (Python 3.11, bytes a run with xz, bz2 and gzip; one of three runs that agreed within 0.5%):
+  6.52 made 1,176, 1,480 and 2,089; 6.40, which wrote one stream a run, 933, 1,280 and 4,327; 6.51, which
+  wrote each WARNING or higher at once, 11,618, 12,581 and 9,185. With `flush_interval=0` each record is a
+  member of its own: on 60,000 lines logged by one process, a gzip log is 4 to 19 times as large as with
+  the default 30 s and an xz log 6 to 118 times (lines that each hold a random id, and lines alike but for
+  a counter; Python 3.11 and 3.14), and xz takes about 0.24 ms of CPU a record, 20 to 35 times as much as
+  with the default 30 s. Records still waiting when the process forks are written just before the fork
+  (Python 3.7 and later; 3.6 has no at-fork hooks), so a program that forks often while records wait gets
+  one more member per fork: a gzip log 8.6 times the size for a loop that forks once per request and logs
+  one INFO line each (2,000 forks).
 - Why: a whole gzip member (xz or bz2 stream, zstd frame) per flush is what keeps the file readable when a
   run is killed and the next one appends to the same day's file, when two processes write it, and after a
   short write on a full disk. A stream kept open across flushes cannot give that: 6.43's left the rest of the
   day unreadable in all three cases. The write before a fork keeps a daemon's first lines: its parent
   leaves with `os._exit`, and after the fork the records would otherwise be left to it, or written twice.
 - Revisit when: a program that forks often, or whose log is written often, needs smaller compressed logs.
-- Approved: 2026-10-24, the user chose "Whole members (Recommended)". The fork part: 2026-10-28, the user
-  chose "Add it to the entry (Recommended)". The first WARNING or higher of an interval written at once and
-  later ones waiting, outside the cases above that write each one (6.52): 2026-12-03, the user chose
-  "First error at once (Recommended)".
+- Approved: 2026-10-24, the user chose "Whole members (Recommended)": a member per write, with each WARNING
+  or higher written at once up to 6.51, as the cases above that write each one still do. The fork part:
+  2026-10-28, the user chose "Add it to the entry (Recommended)". The first WARNING or higher written at
+  once and later ones waiting (6.52): 2026-12-03, the user chose "First error at once (Recommended)", "Only
+  the first warning or error after a quiet flush_interval (30 s) is written at once; later ones wait up to
+  30 s like INFO lines". The loss at a program's own `os._exit` or `os.exec*`, and in a child forked before
+  the import: chief's decision 2026-12-03 (C418), the entry on them below.
 
 ### A record or batch that cannot be written is lost
 - Kind: known limitation
@@ -140,11 +144,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   write the mark, so a later line starts with an invisible U+FEFF and `grep '^2026'` on the decoded log
   misses it. No record is lost. Forced with 2 and 8 processes released at once: a tenth to two fifths of new
   plain files, up to a fifth of gzip ones and a tenth of xz ones, varying with the load. A signal handler's
-  first record after midnight that is not written at once (below WARNING, or a later one of the interval),
-  coming in the instant a compressed log looks at the new day's file, can leave that file with no mark,
-  which Python then reads as `utf-16-le` (or `utf-32-le`), not `utf-16` (forced only; a window of about a
-  microsecond). 6.49's binary and compressed logs put a mark before every record, and its text mode had the
-  two-writer case too.
+  first record after midnight that is not written at once (below WARNING, or from 6.52 a warning that
+  waits), coming in the instant a compressed log looks at the new day's file, can leave that file with no
+  mark, which Python then reads as `utf-16-le` (or `utf-32-le`), not `utf-16` (forced only; a window of
+  about a microsecond). 6.49's binary and compressed logs put a mark before every record, and its text mode
+  had the two-writer case too.
 - Why: the mark is written where the file is empty, and the look at the file and the write are two steps.
   Making them one needs a lock across processes that a signal handler could not take; writing the mark when
   the file is opened ends the missing mark but met 4 to 5 times as many doubled ones in compressed logs.
@@ -152,21 +156,51 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mark.
 - Approved: chief's decision, 2026-11-30 (C320), not the user's words: a known limitation.
 
-### A program that ends in os._exit or os.exec* loses the warnings that followed its first
+### A program that ends in os._exit or os.exec* can lose its last warnings
 - Kind: known limitation
 - What the operator sees: from 6.52 a compressed log writes a WARNING or higher at once when none was
   written at once in the last `flush_interval` seconds, and later ones wait for the timer or the exit. A
   program that ends in `os._exit` or an `os.exec*` call runs no exit hook, so, as a killed run does, it keeps
-  its first warning or error and everything before it, but loses the warnings and errors that followed
-  within `flush_interval` seconds, unless it calls `logging.shutdown()` first. So does the child of a bare
-  `os.fork()` that imports Tee_Logger only after the fork; a child forked after the import, and a
-  multiprocessing worker, write each one at once. Measured on a program that logs 5 INFO and 3 ERROR lines
-  and then calls `os._exit(0)`, and on such a child (Python 3.6 and 3.11, xz and gzip, 3 runs each): 6.51
-  kept 3 of the 3 errors, 6.52 keeps 1; both keep the INFO lines.
+  its first warning or error and everything before it, but can lose what was not yet written when it ended:
+  at most its last `flush_interval` seconds of records, INFO lines and, from 6.52, the warnings and errors
+  among them that did not go at once. So can the child of a bare `os.fork()` that imports Tee_Logger only
+  after the fork. Calling `logging.shutdown()` before the end keeps them. A child forked after the import
+  and a multiprocessing worker write each warning at once, as does a logger with an infinite or NaN
+  interval or whose flusher thread could not be started. Measured on a program that logs 5 INFO and then 3
+  ERROR lines and calls `os._exit(0)`, and on a bare fork's child that does the same, importing Tee_Logger
+  after the fork (Python 3.6 and 3.11, xz and gzip, 3 runs each): 6.51 kept 3 of the 3 errors, 6.52 keeps
+  1; both keep the INFO lines, written with the first error.
 - Why: neither ending runs an exit hook, and nothing a handler can look at tells a process that will end
   so from one that exits normally, or a child forked before the import from a new process (no at-fork hook
-  ran in it). The only cure is 6.51's rule in every process, a write per warning, which made an
-  error-heavy xz log 11 times 6.40's (the issue this change answers).
+  ran in it). The only cure inside the handler is 6.51's rule in every process, a write per warning, which
+  made an error-heavy xz log 12 times 6.40's (the issue this change answers).
 - Revisit when: someone loses errors this way.
 - Approved: chief's decision 2026-12-03 (C418), widening the user's pick of 2026-12-03.
+
+### A child that gets the importer's pid back is taken for the importer
+- Kind: deferred (6.53)
+- What the operator sees: a program that imports Tee_Logger and then daemonizes (the launcher exits) and
+  forks children: once the pids wrap, the child handed the launcher's old pid is taken for the importer,
+  so its warnings wait as the importer's do, where every other child writes each one at once. If it then
+  ends in `os._exit`, as a `socketserver.ForkingMixIn` child does, it can lose those not yet written; 6.51
+  wrote each at once. At most one child per pid wrap: with a `pid_max` of 32768, about once an hour for a
+  daemon that forks 10 children a second.
+- Why: a child is told by a pid other than the importer's, the one sign Python 3.6 gives (it has no
+  at-fork hooks). On 3.7 and later an at-fork hook could mark the child instead.
+- Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
+  at once.
+- Noted: 2026-12-03, the 6.52 review after its second fix round; a deferral, not asked.
+
+### When the flusher thread cannot be started, the warning that tried to start it waits
+- Kind: deferred (6.53)
+- What the operator sees: the first record that waits starts the flusher thread. From 6.52 that can be a
+  warning (one within `flush_interval` of a warning written at once). If the thread cannot be started
+  (see the entry on that above), a logging traceback reports it and that warning stays in the batch: the
+  next warning (each one is then written at once), a record once `flush_interval` has passed, or the close
+  writes it, and a kill or `os._exit` before that loses it. 6.51 wrote it at once. Rare: it needs a
+  process out of threads.
+- Why: whether a record goes at once is decided before the start is tried.
+- Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
+  at once.
+- Noted: 2026-12-03, the 6.52 review after its second fix round; a deferral, not asked.
 
