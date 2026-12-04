@@ -44,21 +44,21 @@ tl = teeLogger(
 Compressed logs are written in batches so they compress well. A batch goes to disk:
 
 - at once for a `WARNING` or above (`warning`, `error`, `critical`, `exception`, …) when none was written at once in the last `flush_interval` seconds (default 30); later ones wait as other records do,
-- at once for each `WARNING` or above, as in 6.51, in a child forked after Tee_Logger was imported, a multiprocessing worker, with an infinite or NaN interval, and once the flusher thread could not be started; not yet for a child handed the importer's pid back after the pids wrap, or for the warning that tried to start that thread (planned for 6.53),
+- at once for each `WARNING` or above, as in 6.51, in a child forked after Tee_Logger was imported, a multiprocessing worker, with an infinite or NaN interval, and once the flusher thread could not be started,
 - otherwise at most `flush_interval` seconds after a record is logged, even if the program goes quiet, or as soon as 1 MiB of records is waiting.
 
 So if the process is killed (OOM, `SIGKILL`, a `SIGTERM` it has no handler for, such as a batch job's at its time limit, segfault) or ends in `os._exit` or an `os.exec*` call, at most the last `flush_interval` seconds of records are lost (with an infinite or NaN interval, or once the flusher thread could not be started, those logged since the last write), and its first warning or error is already on disk with everything before it. Each batch is written as a whole gzip member (xz or bz2 stream, zstd frame), and `zcat`, `xz -dc`, `bzip2 -dc`, `zstd -dc` and Python's readers read the members back as one file. So a log stays readable however its writers end, including when a restarted run or a second process with the same `programName` appends to the same day's file.
 
 Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 
-- Each batch is compressed on its own, so frequent writes make a log larger: short runs that log 50 errors each make an xz log 1.2 to 1.3 times 6.40's (6.51: 11 to 12 times), or 1.6 times with the errors spread over a minute; a child forked after Tee_Logger was imported or a multiprocessing worker, which write each one at once, still makes 6.51's size (deferred to 6.53). `flush_interval=0`, a member per record, makes a gzip log 4 to 19 times the size and an xz log 6 to 118 times (measured on 60,000 lines, from varied to alike). Waiting records are written before each fork (Python 3.7+), which adds a member per fork.
+- Each batch is compressed on its own, so frequent writes make a log larger: short runs that log 50 errors each make an xz log 1.2 to 1.3 times 6.40's (6.51: 11 to 12 times), or 1.6 times with the errors spread over a minute; a child forked after Tee_Logger was imported or a multiprocessing worker, which write each one at once, still makes 6.51's size. `flush_interval=0`, a member per record, makes a gzip log 4 to 19 times the size and an xz log 6 to 118 times (measured on 60,000 lines, from varied to alike). Waiting records are written before each fork (Python 3.7+), which adds a member per fork.
 - A record or batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr.
 - `binary_mode=False` does not apply to compressed logs.
 - If the background flusher cannot be started (the process is out of threads), it is not tried again; records then reach disk on `WARNING` and above, on a later record, and at exit.
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - A program that ends in `os._exit` or an `os.exec*` call without `logging.shutdown()` first can lose, as a killed one does, what was not yet written, warnings that did not go at once included (6.51 wrote each one at once); so can the child of a bare `os.fork()` that imports Tee_Logger only after the fork.
-- On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record.
+- On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record. A forked child handed the importer's pid back after the pids wrap is taken for the importer, so its warnings wait.
 
 Disable file logging:
 
@@ -178,6 +178,10 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.53 from 6.52
+
+- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other forked child does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. Python 3.6, which has no at-fork hooks, keeps 6.52's behaviour. Nothing else an operator sees changes, and nothing to change.
 
 ## Upgrading to 6.52 from 6.51
 

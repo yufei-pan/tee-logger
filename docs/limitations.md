@@ -9,8 +9,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   A log is written at most `flush_interval` seconds after a record, at once for a WARNING or higher when
   none was written at once in the last `flush_interval` seconds (for each one, as 6.51 did, in a child
   forked after Tee_Logger was imported, a multiprocessing worker, once the flusher thread could not be
-  started, and with an infinite or NaN interval; not yet for a child handed the importer's pid back, or for
-  the warning that tried to start that thread, both deferred below), before a fork, and at exit. So a run
+  started, and with an infinite or NaN interval), before a fork, and at exit. So a run
   that is killed, or that ends in `os._exit` or an `os.exec*` call (which run no exit hook either; see the
   entry on them below), keeps its first warning or error and everything before it, but can lose what was
   not yet written when it ended, warnings and errors that did not go at once included: while the flusher
@@ -24,7 +23,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   gave 1.21 and 11 times. With the 50 errors spread over a run of a minute, an xz log made 2,247 bytes a
   run against 6.40's 1,419, about 1.6 times (6.51: 13,021). In a child forked after the import or a
   multiprocessing worker, which write each WARNING or higher at once, such a log keeps 6.51's size, about
-  12 times 6.40's for xz at 50 errors a run (deferred to 6.53; see the entry on them below). With
+  12 times 6.40's for xz at 50 errors a run (not approved; see the entry on them below). With
   `flush_interval=0` each record is a member of its own: on 60,000 lines logged by one process, a gzip log
   is 4 to 19 times as large as with the default 30 s and an xz log 6 to 118 times (lines that each hold a
   random id, and lines alike but for a counter; Python 3.11 and 3.14), and xz takes about 0.24 ms of CPU a
@@ -48,7 +47,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the last write made at once, so that warnings that keep coming get one write at once per
   `flush_interval`, is our reading, not the pick's words. The loss at a program's own `os._exit` or
   `os.exec*`, and in a child forked before the import: chief's decision 2026-12-03 (C418), the entry on
-  them below. The size in forked children and workers is not approved: deferred, the entry on them below.
+  them below. The size in forked children and workers is not approved: proposed as a known limitation,
+  waiting for the user's answer, the entry on them below.
 
 ### A record or batch that cannot be written is lost
 - Kind: known limitation
@@ -141,7 +141,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   then (its startup lines). And, as with any logging handler on 3.6, a child forked while another thread holds the
   handler's lock (writing a record or a batch, or switching to the new day's file) hangs at its first
   record: 3.6 does not re-create handler locks in a child. With xz, a 30 s interval and a fork now and then,
-  that is about one fork in 15,000. 3.7+ is not affected.
+  that is about one fork in 15,000. Proposed, waiting for the user's answer: a child handed the importer's
+  pid back once the pids wrap (a daemonized program's, after its launcher has exited) is taken for the
+  importer, so its warnings wait as the importer's do, and one that ends in `os._exit` (a
+  `socketserver.ForkingMixIn` child) can lose them: 0 of 3 errors kept, measured with a real wrap. At most
+  one child per wrap: about once an hour for a daemon that forks 10 children a second with a `pid_max` of
+  32768. 3.7+ is affected by none of these (it has at-fork hooks).
 - Why: 3.6 is past its end of life; the pid check covers batches and the flusher at one
   `os.getpid()` per record, and nothing in a handler can take back a lock a thread of the parent held.
 - Revisit when: 3.6 support ends, and the pid check can go.
@@ -181,8 +186,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   once. So can the child of a bare `os.fork()` that imports Tee_Logger only after the fork. Calling
   `logging.shutdown()` before the end keeps them. A child forked after the import and a multiprocessing
   worker write each warning at once, as does a logger with an infinite or NaN interval or whose flusher
-  thread could not be started; not yet a child handed the importer's pid back, or the warning that tried to
-  start that thread (both deferred below). Measured on a program that logs 5 INFO and then 3 ERROR lines
+  thread could not be started. Measured on a program that logs 5 INFO and then 3 ERROR lines
   and calls `os._exit(0)`, and on a bare fork's child that does the same, importing Tee_Logger after the
   fork (Python 3.6 and 3.11, xz and gzip, 3 runs each): 6.51 kept 3 of the 3 errors, 6.52 keeps 1; both
   keep the INFO lines, written with the first error.
@@ -193,46 +197,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone loses errors this way.
 - Approved: chief's decision 2026-12-03 (C418), widening the user's pick of 2026-12-03.
 
-### A child that gets the importer's pid back is taken for the importer
-- Kind: deferred (6.53)
-- What the operator sees: in a program that imports Tee_Logger, then daemonizes (the launcher exits) and
-  forks children, the child handed the launcher's old pid once the pids wrap is taken for the importer: its
-  warnings wait, the first one too when its parent wrote one at once within `flush_interval` before the
-  fork, where every other child writes each one at once. If it then ends in `os._exit`, as a
-  `socketserver.ForkingMixIn` child does, it can lose those not yet written; 6.51 wrote each at once. At
-  most one child per pid wrap: with a `pid_max` of 32768, about once an hour for a daemon that forks 10
-  children a second.
-- Why: a child is told by a pid other than the importer's, the one sign Python 3.6 gives (it has no
-  at-fork hooks). On 3.7 and later an at-fork hook could mark the child instead.
-- Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
-  at once.
-- Noted: 2026-12-03, the 6.52 review after its second fix round; a deferral, not asked.
-
-### When the flusher thread cannot be started, the warning that tried to start it waits
-- Kind: deferred (6.53)
-- What the operator sees: the first record that waits starts the flusher thread. From 6.52 that can be a
-  warning (one within `flush_interval` of a warning written at once). If the thread cannot be started
-  (see the entry on that above), a logging traceback reports it and that warning stays in the batch: the
-  next warning (each one is then written at once), a record once `flush_interval` has passed, or the close
-  writes it, and a kill or `os._exit` before that loses it. 6.51 wrote it at once. Rare: it needs a
-  process out of threads.
-- Why: whether a record goes at once is decided before the start is tried.
-- Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
-  at once.
-- Noted: 2026-12-03, the 6.52 review after its second fix round; a deferral, not asked.
-
 ### A forked child or a multiprocessing worker that logs many warnings keeps 6.51's log size
-- Kind: deferred (6.53)
+- Kind: open: proposed as a known limitation, waiting for the user's answer
 - What the operator sees: a child forked after Tee_Logger was imported (a pre-fork server's workers, a bare
-  `os.fork()`'s child) and a multiprocessing worker still write each WARNING or higher at once, as a member
-  of its own, as 6.51 did in every process. So a compressed log that such processes fill with warnings or
-  errors stays at 6.51's size: about 12 times 6.40's for xz at 50 errors a run (the workload in the first
-  entry), where the program's own process now makes 1.2 to 1.3 times.
-- Why: these processes can end without exit hooks: a bare fork's child leaves with `os._exit`, and the end
-  of a Pool's `with` block kills its workers (`terminate()`). There a warning that waits is lost: in the
-  first build of 6.52, which made them wait, four bare fork children that left with `os._exit` kept 4 of
-  their 40 errors, and `with Pool(4) as p: p.map(...)` as few as 1 of 40.
-- Revisit when: 6.53, which starts with a design check of which processes and handlers write each warning
-  at once.
-- Noted: 2026-12-03, the re-read of 6.52's texts; a deferral, not asked.
-
+  `os.fork()`'s child) and a multiprocessing worker write each WARNING or higher at once, as a member of its
+  own, as 6.51 did in every process. A `with Pool(4)` run whose workers log 200 INFO and 50 ERROR lines
+  makes about 11.3 KB of xz a run (zstd 7.9 KB), where as many lines from a program's own process make
+  1.2 KB (measured on 6.53: 12 runs each with fork, spawn and forkserver, and the 48 runs of the first
+  entry's workload; Python 3.14, 3.11 and 3.6; zstd on 3.14).
+- Why: these processes end without exit hooks in normal runs: a bare fork's child leaves with `os._exit`, and
+  the end of a Pool's `with` block kills its workers (`terminate()`). Nothing can be hooked there, so a
+  warning that waits is lost: on a build that made them wait, those Pool runs kept 71 to 328 of 600 errors
+  (as few as 1 of 50 in a run) and a `socketserver.ForkingMixIn` server 50 of 100, all with exit code 0.
+- Revisit when: someone's Pool or pre-fork program has compressed logs too large from its children's
+  warnings.
+- Noted: 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the 6.53 design check found no
+  cure without that loss and proposed it as a known limitation. The question is in docs/progress.md.
