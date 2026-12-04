@@ -179,7 +179,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.52 from 6.51
 
-- A record logged while Python exits, after `logging.shutdown` closed the log (such as one an object's `__del__` logs as the program ends), is written to the log, in every kind of log. 6.51 printed a `--- Logging error ---` traceback on stderr for it (`import of io halted`) and lost the record; 6.40 lost it from a binary log and raised the error into the caller. Nothing to change.
+- A record logged while Python exits, after `logging.shutdown` closed the log (such as one an object's `__del__` logs as the program ends), is written to the log, in every kind of log. 6.51 printed a `--- Logging error ---` traceback on stderr for it (`import of io halted`) and lost the record; 6.40 lost it from a binary log and raised the error into the caller. `teeexception` there now prints its line too; 6.51 raised an import error into the caller instead. Nothing to change.
 - The first record after midnight, when Python logs it while exiting, stays in the previous day's file. 6.51 switched to the new day's file there, which lost the record with a traceback, and earlier in the exit started the day's log cleanup in a thread: Python 3.12 and later refused it (`Failed to start the cleanup` on stderr), and on 3.8 to 3.11 the process never exited. The next start makes the new day's file and does the cleanup. Nothing to change.
 
 ## Upgrading to 6.51 from 6.50
