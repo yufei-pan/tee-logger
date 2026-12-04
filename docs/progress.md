@@ -2,7 +2,7 @@
 
 Open work lives here and nowhere else (RULES, "Long work: the progress file"). Edit rows in place, in the commit that changes the work.
 
-State at 2026-11-30: v6.51 is the latest release (the merge of feat/651, abd00d9); no next version is planned (no deferred entry is left).
+State at 2026-12-04: v6.52 is the latest release (2026-12-03, the downstream issues #2 and #3). 6.53 takes its three deferrals, starting with a design check (rows below).
 
 ## Goal
 - 2026-11-05, for every cas tool: "we improve the cas scripts iteratively. feel free to add scope / tasks if when doing some work, you noticed some other thing that can be improved with cas scripts." (the user; no goal for this repo alone is written in the repo)
@@ -10,7 +10,7 @@ State at 2026-11-30: v6.51 is the latest release (the merge of feat/651, abd00d9
 ## Open work
 
 ### tee-logger 6.53 (from 6.52's reviews; design check first)
-- **Design check: which processes and handlers write each warning at once** (RULES, "Step back when findings repeat": 6.52's final review and both re-reviews found their behaviour findings in this part). Two deferred (6.53) entries in docs/limitations.md (written by t652t): a child that gets the importer's pid back after a pid wrap is taken for the importer; a warning whose record tried to start a flusher thread that could not start stays in the batch. Candidate from the re-review: on 3.7+ an at-fork flag in place of the pid comparison. State: not started (after 6.52's release). From: 6.52's re-reviews, a deferral, not asked. From: issue #3, not asked.
+- **Design check: which processes and handlers write each warning at once** (RULES, "Step back when findings repeat": 6.52's final review and both re-reviews found their behaviour findings in this part). Three deferred (6.53) entries in docs/limitations.md (written with 6.52): a child that gets the importer's pid back after a pid wrap is taken for the importer; a warning whose record tried to start a flusher thread that could not start stays in the batch; a forked child or a multiprocessing worker that logs many warnings keeps 6.51's log size. Candidate from the re-review: on 3.7+ an at-fork flag in place of the pid comparison. State: not started (after 6.52's release). From: 6.52's re-reviews, a deferral, not asked. From: issue #3, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
