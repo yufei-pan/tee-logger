@@ -43,17 +43,17 @@ tl = teeLogger(
 
 Compressed logs are written in batches so they compress well. A batch goes to disk:
 
-- at once for a `WARNING` or above (`warning`, `error`, `critical`, `exception`, …) when none was written at once in the last `flush_interval` seconds (default 30); later ones wait as other records do,
+- at once for a `WARNING` or above (`warning`, `error`, `critical`, `exception`, …) when none was written at once in the last `flush_interval` seconds (default 30), and each one in a forked child or a multiprocessing worker; later ones wait as other records do,
 - otherwise at most `flush_interval` seconds after a record is logged, even if the program goes quiet, or as soon as 1 MiB of records is waiting.
 
-So if the process is killed (OOM, `SIGKILL`, segfault), at most the last `flush_interval` seconds of records are lost, and its first warning or error is already on disk with everything before it. Each batch is written as a whole gzip member (xz or bz2 stream, zstd frame), and `zcat`, `xz -dc`, `bzip2 -dc`, `zstd -dc` and Python's readers read the members back as one file. So a log stays readable however its writers end, including when a restarted run or a second process with the same `programName` appends to the same day's file.
+So if the process is killed (OOM, `SIGKILL`, segfault) or ends in an `os.exec*` call, at most the last `flush_interval` seconds of records are lost, and its first warning or error is already on disk with everything before it. Each batch is written as a whole gzip member (xz or bz2 stream, zstd frame), and `zcat`, `xz -dc`, `bzip2 -dc`, `zstd -dc` and Python's readers read the members back as one file. So a log stays readable however its writers end, including when a restarted run or a second process with the same `programName` appends to the same day's file.
 
 Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 
-- Each batch is compressed on its own, so frequent writes make a log larger: short runs that log 50 errors each make an xz log about 1.2 times 6.40's, and `flush_interval=0` makes a gzip log three times the size. Waiting records are written before each fork (Python 3.7+), which adds a member per fork.
+- Each batch is compressed on its own, so frequent writes make a log larger: short runs that log 50 errors each make an xz log about 1.2 times 6.40's, and `flush_interval=0`, a member per record, makes a gzip log 4 to 19 times the size and an xz log 6 to 118 times (measured on 60,000 lines, from varied to alike). Waiting records are written before each fork (Python 3.7+), which adds a member per fork.
 - A record or batch that cannot be written (a full disk) is lost, and each failed write is reported on stderr.
 - `binary_mode=False` does not apply to compressed logs.
-- If the background flusher cannot be started (the process is out of threads), it is not tried again; records then reach disk with a `WARNING` or above written at once, on a later record, and at exit.
+- If the background flusher cannot be started (the process is out of threads), it is not tried again; records then reach disk on `WARNING` and above, on a later record, and at exit.
 - On Python 3.6 and 3.7.0 to 3.7.1, when records fall back to stderr, another thread's output can land inside a record's line.
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record.
@@ -75,7 +75,7 @@ tl = teeLogger(noLog=True)
 | `callerStackDepth` | `-1` | Auto-resolve direct caller; use `0+` for manual stack offset |
 | `in_place_compression` | `None` | `zstd`/`zst`, `xz`/`lzma`, `gzip`, `bz2`, or `True` (first available, in that order) |
 | `compression_level` | gzip, bz2, xz `1`; zstd `3` | gzip/bz2 `compresslevel`, xz `preset`, zstd `level` (xz presets 7–9 need hundreds of MB of RAM); a numeric string such as `'5'` is taken as the number; a level the backend refuses is reported at the start, and the default is used |
-| `flush_interval` | `30` | Max seconds before compressed records reach disk; a WARNING+ is written at once when none was in the last `flush_interval` seconds; `0` = every record, `float('inf')` = only on each WARNING+, per 1 MiB of records, and at close |
+| `flush_interval` | `30` | Max seconds before compressed records reach disk; a WARNING+ is written at once when none was written at once in the last `flush_interval` seconds (each one in a forked child or a multiprocessing worker); `0` = every record, `float('inf')` = only on each WARNING+, per 1 MiB of records, and at close |
 | `binary_mode` | `True` | Uncompressed logs: `\n` line ends, and a character the encoding lacks is escaped; `False` writes as a text file does (the platform's line ends; a record the encoding cannot hold is dropped with a logging error). Compressed logs are always binary |
 | `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` = off) |
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
@@ -100,7 +100,7 @@ MyApp_log/
     └── MyApp_2025-02-10_01-33-26.log
 ```
 
-A process that runs past midnight closes its file and continues in the new day's folder; the first line there names the file it continued from. A record logged while Python exits (from a `__del__`) goes to the file in use, past midnight too.
+A process that runs past midnight closes its file and continues in the new day's folder; the first line there names the file it continued from. Records logged once Python is finalizing (from a `__del__` at the end of the exit) go to the file in use, past midnight too. An `atexit` callback runs earlier, so its record after midnight still moves to the new day's file, but the exit does not wait for the day's cleanup that starts: an archive cut short leaves its day-folder, logs intact, in a `.compressing-<pid>` folder, which a cleanup archives again once it is a day old.
 
 Log files are opened without following symlinks, so a link planted at a predictable log path cannot redirect writes into another file. Still, avoid pointing `systemLogFileDir` (or running with the default `.`) at a directory other users can write to.
 
@@ -180,8 +180,8 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 ## Upgrading to 6.52 from 6.51
 
 - A record logged while Python exits, after `logging.shutdown` closed the log (such as one an object's `__del__` logs as the program ends), is written to the log, in every kind of log. 6.51 printed a `--- Logging error ---` traceback on stderr for it (`import of io halted`) and lost the record; 6.40 lost it from a binary log and raised the error into the caller. `teeexception` there now prints its line too; 6.51 raised an import error into the caller instead. Nothing to change.
-- The first record after midnight, when Python logs it while exiting, stays in the previous day's file. 6.51 switched to the new day's file there, which lost the record with a traceback, and earlier in the exit started the day's log cleanup in a thread: Python 3.12 and later refused it (`Failed to start the cleanup` on stderr), and on 3.8 to 3.11 the process never exited. The next start makes the new day's file and does the cleanup. Nothing to change.
-- A compressed log writes a `WARNING` or above at once only when none was written at once in the last `flush_interval` seconds (default 30); later ones wait, as other records do, up to `flush_interval` seconds. 6.51 wrote each one at once as a member of its own, so a program that logs many warnings or errors got a much larger log: short runs that log 50 errors each made an xz log 11 times 6.40's, now 1.2 times. A run killed with `SIGKILL` still keeps its first error and everything before it, but can lose the warnings and errors that followed it within `flush_interval` seconds, as it can lose other records. `flush_interval=float('inf')` still writes each one at once, and `0` every record. Nothing to change.
+- Records logged once Python is finalizing (from a `__del__` at the end of the exit) stay in the file in use, past midnight too. 6.51 switched to the new day's file there, which lost the record with a traceback, and earlier in the exit started the day's log cleanup in a thread: Python 3.12 and later refused it (`Failed to start the cleanup` on stderr), and on 3.8 to 3.11 the process never exited. The next start makes the new day's file and does the cleanup. A record from an `atexit` callback still switches, as in 6.51. Nothing to change.
+- A compressed log writes a `WARNING` or above at once only when none was written at once in the last `flush_interval` seconds (default 30); later ones wait, as other records do, up to `flush_interval` seconds. 6.51 wrote each one at once as a member of its own, so a program that logs many warnings or errors got a much larger log: short runs that log 50 errors each made an xz log 11 times 6.40's, now 1.2 times. A run killed with `SIGKILL`, or one that ends in an `os.exec*` call, still keeps its first error and everything before it, but can lose the warnings and errors that followed it within `flush_interval` seconds, as it can lose other records. A forked child and a multiprocessing worker, which can end without exit hooks (`os._exit`, a Pool's `terminate()`), still write each one at once, as does a logger whose flusher thread could not be started; `flush_interval=float('inf')` still writes each one at once, and `0` every record. Nothing to change.
 
 ## Upgrading to 6.51 from 6.50
 
