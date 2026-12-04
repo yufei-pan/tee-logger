@@ -44,7 +44,7 @@ tl = teeLogger(
 Compressed logs are written in batches so they compress well. A batch goes to disk:
 
 - at once for a `WARNING` or above (`warning`, `error`, `critical`, `exception`, …) when none was written at once in the last `flush_interval` seconds (default 30); later ones wait as other records do,
-- at once for each `WARNING` or above, as in 6.51, in a child forked after Tee_Logger was imported, a multiprocessing worker, with an infinite or NaN interval, and once the flusher thread could not be started,
+- at once for each `WARNING` or above, as in 6.51, in a child forked after Tee_Logger was imported, a multiprocessing worker, with an infinite or NaN interval, and, from the record after the one that tried, once the flusher thread could not be started,
 - otherwise at most `flush_interval` seconds after a record is logged, even if the program goes quiet, or as soon as 1 MiB of records is waiting.
 
 So if the process is killed (OOM, `SIGKILL`, a `SIGTERM` it has no handler for, such as a batch job's at its time limit, segfault) or ends in `os._exit` or an `os.exec*` call, at most the last `flush_interval` seconds of records are lost (with an infinite or NaN interval, or once the flusher thread could not be started, those logged since the last write), and its first warning or error is already on disk with everything before it. Each batch is written as a whole gzip member (xz or bz2 stream, zstd frame), and `zcat`, `xz -dc`, `bzip2 -dc`, `zstd -dc` and Python's readers read the members back as one file. So a log stays readable however its writers end, including when a restarted run or a second process with the same `programName` appends to the same day's file.
@@ -181,7 +181,8 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 ## Upgrading to 6.53 from 6.52
 
-- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other forked child does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. Python 3.6, which has no at-fork hooks, keeps 6.52's behaviour. Nothing else an operator sees changes, and nothing to change.
+- On Python 3.7 and later, a forked child that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other forked child does. 6.52 took it for the importer and made its warnings wait, so one that ended in `os._exit` could lose them. A child handed back the pid its logger was made under also starts a flusher thread of its own, so its INFO lines reach the disk within `flush_interval` seconds; 6.52 left them for a record logged after `flush_interval` seconds, a warning, or the exit. Python 3.6, which has no at-fork hooks, keeps 6.52's behaviour.
+- Forked children and multiprocessing workers still write each warning at once, so their logs keep 6.52's size (an open question; see [docs/limitations.md](docs/limitations.md)). Nothing else an operator sees changes, and nothing to change.
 
 ## Upgrading to 6.52 from 6.51
 
@@ -192,7 +193,6 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 - A run that is killed, or that ends in `os._exit` or an `os.exec*` call, still keeps its first warning or error and everything before it. It can now also lose the later ones of its last `flush_interval` seconds, as it could lose INFO lines.
 - To keep them, a program that ends in `os._exit` or `os.exec*` (or the child of a bare `os.fork()` that imports Tee_Logger only after the fork) calls `logging.shutdown()` first.
 - Each one is still written at once, as in 6.51: in a child forked after Tee_Logger was imported and in a multiprocessing worker, which can end without exit hooks (so their logs keep 6.51's size); with `flush_interval=float('inf')` or NaN; and once the flusher thread could not be started. `0` writes every record.
-- Planned for 6.53 (see [docs/limitations.md](docs/limitations.md)): a design check of which processes write each warning at once. It covers the log size in forked children and workers, and two rare cases where a warning waits that 6.51 wrote at once: a forked child handed the importer's pid back after the pids wrap, and the warning that tried to start a flusher thread that could not be started.
 
 ## Upgrading to 6.51 from 6.50
 
