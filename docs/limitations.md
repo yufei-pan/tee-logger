@@ -24,14 +24,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   gave 1.21 and 11 times. With the 50 errors spread over a run of a minute, an xz log made 2,247 bytes a
   run against 6.40's 1,419, about 1.6 times (6.51: 13,021). In a child forked after the import or a
   multiprocessing worker, which write each WARNING or higher at once, such a log keeps 6.51's size, about
-  12 times 6.40's for xz at 50 errors a run (not approved; see the entry on them below). With
+  12 times 6.40's for xz at 50 errors a run (see the entry on them below). With
   `flush_interval=0` each record is a member of its own: on 60,000 lines logged by one process, a gzip log
   is 4 to 19 times as large as with the default 30 s and an xz log 6 to 118 times (lines that each hold a
   random id, and lines alike but for a counter; Python 3.11 and 3.14), and xz takes about 0.24 ms of CPU a
   record, 20 to 35 times as much as with the default 30 s. Records still waiting when the process forks are
   written just before the fork (Python 3.7 and later; 3.6 has no at-fork hooks), so a program that forks
   often while records wait gets one more member per fork: a gzip log 8.6 times the size for a loop that
-  forks once per request and logs one INFO line each (2,000 forks).
+  forks once per request and logs one INFO line each (2,000 forks). A long-running process that logs a
+  line every few seconds gets a member every `flush_interval` from the timer: one line every 2 s for 2
+  hours made 73,344 bytes of xz, about 5.7 times 6.40's 12,908 (6.51: 73,140), under 1 MB a day; a larger
+  `flush_interval` makes fewer members.
 - Why: a whole gzip member (xz or bz2 stream, zstd frame) per flush is what keeps the file readable when a
   run is killed and the next one appends to the same day's file, when two processes write it, and after a
   short write on a full disk. A stream kept open across flushes cannot give that: 6.43's left the rest of the
@@ -48,8 +51,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the last write made at once, so that warnings that keep coming get one write at once per
   `flush_interval`, is our reading, not the pick's words. The loss at a program's own `os._exit` or
   `os.exec*`, and in a child forked before the import: chief's decision 2026-12-03 (C418), the entry on
-  them below. The size in forked children and workers is not approved: proposed as a known limitation,
-  waiting for the user's answer, the entry on them below.
+  them below. The size in forked children and workers: chief's decision 2026-12-04 (C422), the entry on
+  them below. The slow long-running logger's figure and the `flush_interval` knob: chief's decision
+  2026-12-04 (C424).
 
 ### A record or batch that cannot be written is lost
 - Kind: known limitation
@@ -162,7 +166,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   then (its startup lines). And, as with any logging handler on 3.6, a child forked while another thread holds the
   handler's lock (writing a record or a batch, or switching to the new day's file) hangs at its first
   record: 3.6 does not re-create handler locks in a child. With xz, a 30 s interval and a fork now and then,
-  that is about one fork in 15,000. Proposed, waiting for the user's answer: a child handed the importer's
+  that is about one fork in 15,000. A child handed the importer's
   pid back once the pids wrap (a daemonized program's, after its launcher has exited) is not always told
   from the importer. Depending on what was logged before the fork, its later warnings can wait as the
   importer's do, and be lost if it ends in `os._exit` (a `socketserver.ForkingMixIn` child: 0 of 3 errors
@@ -175,7 +179,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `os.getpid()` per record, and nothing in a handler can take back a lock a thread of the parent held.
 - Revisit when: 3.6 support ends, and the pid check can go.
 - Approved: 2026-10-28, the user chose "Add the 3.6 pid check", whose question named the daemon's lines;
-  the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)".
+  the handler lock: 2026-10-29, the user chose "Known limitation (Recommended)"; the pid-wrap child:
+  chief's decision 2026-12-04 (C423), option (a).
 
 ### A new log file can get its byte order mark twice, or not at all
 - Kind: known limitation
@@ -223,7 +228,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision 2026-12-03 (C418), widening the user's pick of 2026-12-03.
 
 ### A forked child or a multiprocessing worker that logs many warnings keeps 6.51's log size
-- Kind: open: proposed as a known limitation, waiting for the user's answer
+- Kind: known limitation
 - What the operator sees: a child forked after Tee_Logger was imported (a pre-fork server's workers, a bare
   `os.fork()`'s child) and a multiprocessing worker write each WARNING or higher at once, as a member of its
   own, as 6.51 did in every process. A `with Pool(4)` run whose workers log 200 INFO and 50 ERROR lines
@@ -242,6 +247,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   tells it from a bare fork's child that will leave with `os._exit`.
 - Revisit when: someone's Pool or pre-fork program has compressed logs too large from its children's
   warnings.
-- Noted: 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the 6.53 design check found no
-  cure without that loss and proposed it as a known limitation. The question is in docs/progress.md, under
-  "Questions waiting for the user".
+- Approved: chief's decision 2026-12-04 (C422), option (a), a known limitation (the errors are kept; only
+  the size stays at 6.51's). Noted 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the
+  6.53 design check found no cure without that loss.
