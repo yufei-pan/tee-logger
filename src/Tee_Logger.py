@@ -438,7 +438,8 @@ def _tar_with_cli(workDir, day, tmpArchive, disable_colors=..., mode=0o777):
     try:
         with _new_file(tmpArchive, mode) as out:
             proc = subprocess.run(['tar', '-cJf', '-', day], cwd=workDir, stdout=out, stderr=subprocess.PIPE)
-        if proc.returncode == 0:
+        # (a program that ignores SIGCHLD, or reaps every child itself, reads 0 for a tar that failed)
+        if proc.returncode == 0 and not proc.stderr:
             return True
         reason = proc.stderr.decode(errors='replace').strip() or f'exit code {proc.returncode}'
     except Exception as e:

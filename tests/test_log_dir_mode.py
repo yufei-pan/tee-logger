@@ -209,7 +209,18 @@ def test_the_archive_goes_to_a_file_of_its_own(tmp_path, monkeypatch, umask, bac
     archive = tmp_path / "2019-01-01.tar.xz"
     assert not archive.is_symlink() and _mode(archive) == 0o600
     with tarfile.open(str(archive)) as tar:
-        assert sorted(tar.getnames()) == ["2019-01-01", "2019-01-01/a.log"]
+        assert tar.extractfile("2019-01-01/a.log").read() == b"x\n"  # (macOS can add a ._a.log beside it)
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+def test_a_file_put_at_the_archives_name_meanwhile_is_not_written_to(tmp_path, monkeypatch, umask):
+    claim, other = tmp_path / "2019-01-01.compressing-99999", tmp_path / "other"
+    _seed(claim / "2019-01-01")
+    other.write_text("x")
+    (claim / "2019-01-01.tar.xz.tmp").symlink_to(other)
+    monkeypatch.setattr(Tee_Logger, "_remove_quietly", lambda path: None)  # as one put there just after the removal
+    assert compress_folder(str(claim), disable_colors=True) is False
+    assert other.read_text() == "x" and (tmp_path / "2019-01-01" / "a.log").read_text() == "x\n"
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)
