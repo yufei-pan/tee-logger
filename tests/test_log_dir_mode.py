@@ -1,4 +1,5 @@
 """log_dir_mode: the mode of the folders Tee_Logger makes, and of the archives made of them."""
+import lzma
 import os
 import shutil
 import stat
@@ -210,6 +211,7 @@ def test_the_archive_goes_to_a_file_of_its_own(tmp_path, monkeypatch, umask, bac
     assert not archive.is_symlink() and _mode(archive) == 0o600
     with tarfile.open(str(archive)) as tar:
         assert tar.extractfile("2019-01-01/a.log").read() == b"x\n"  # (macOS can add a ._a.log beside it)
+    lzma.decompress(archive.read_bytes())  # (fails on an archive that tar padded with NULs, as macOS's does what goes to "-")
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)

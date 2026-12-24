@@ -437,7 +437,10 @@ def _tar_with_cli(workDir, day, tmpArchive, disable_colors=..., mode=0o777):
         return False
     try:
         with _new_file(tmpArchive, mode) as out:
-            proc = subprocess.run(['tar', '-cJf', '-', day], cwd=workDir, stdout=out, stderr=subprocess.PIPE)
+            # the file that is its standard output: "-" to GNU tar; the tar of macOS and the BSDs pads that with NULs, behind which
+            # Python's lzma fails, and does not where it is given a name, which /dev/fd/1 is
+            name = '-' if sys.platform.startswith('linux') else '/dev/fd/1'
+            proc = subprocess.run(['tar', '-cJf', name, day], cwd=workDir, stdout=out, stderr=subprocess.PIPE)
         # (a program that ignores SIGCHLD, or reaps every child itself, reads 0 for a tar that failed)
         if proc.returncode == 0 and not proc.stderr:
             return True
