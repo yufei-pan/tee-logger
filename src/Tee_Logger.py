@@ -405,7 +405,8 @@ def _make_log_dirs(path, mode):
     ``makedirs`` gives its ``mode`` to the last folder alone (from Python 3.7; ``parent_mode`` is new in 3.15).
     """
     parent = os.path.dirname(path)
-    if parent != path and not os.path.exists(parent):  # a root (a Windows drive that is not there) is its own parent
+    # a root (a Windows drive that is not there) is its own parent; a link to nowhere is left to makedirs to report
+    if parent != path and not os.path.lexists(parent):
         _make_log_dirs(parent, mode)
     os.makedirs(path, mode, exist_ok=True)
 
@@ -425,13 +426,18 @@ def _remove_path(path):
     except FileNotFoundError:
         pass
 
-def _tar_with_cli(workDir, day, tmpArchive, disable_colors=...):
+def _new_file(path, mode):
+    """Open a file made here, no wider open than ``mode``: what has its name is removed, never written to."""
+    _remove_quietly(path)
+    return io.open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666 & mode), 'wb')
+
+def _tar_with_cli(workDir, day, tmpArchive, disable_colors=..., mode=0o777):
     """Archive ``workDir/day`` into ``tmpArchive`` with the system ``tar`` and ``xz``."""
     if os.name == 'nt' or not (shutil.which('tar') and shutil.which('xz')):
         return False
     try:
-        proc = subprocess.run(['tar', '-cJf', tmpArchive, day], cwd=workDir,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with _new_file(tmpArchive, mode) as out:
+            proc = subprocess.run(['tar', '-cJf', '-', day], cwd=workDir, stdout=out, stderr=subprocess.PIPE)
         if proc.returncode == 0:
             return True
         reason = proc.stderr.decode(errors='replace').strip() or f'exit code {proc.returncode}'
@@ -442,10 +448,10 @@ def _tar_with_cli(workDir, day, tmpArchive, disable_colors=...):
             'warning', disable_colors)
     return False
 
-def _tar_with_tarfile(folder, day, tmpArchive, disable_colors=...):
+def _tar_with_tarfile(folder, day, tmpArchive, disable_colors=..., mode=0o777):
     """Archive ``folder`` as ``day/`` into ``tmpArchive`` with :mod:`tarfile`."""
     try:
-        with tarfile.open(tmpArchive, 'w:xz') as tar:
+        with _new_file(tmpArchive, mode) as out, tarfile.open(fileobj=out, mode='w:xz') as tar:
             tar.add(folder, arcname=day)
         return True
     except Exception as e:
@@ -482,15 +488,12 @@ def _fsync_path(path):
     finally:
         os.close(fd)
 
-def _sync_tmp_archive(tmpArchive, day, disable_colors=..., mode=0o777):
-    """Flush the finished temporary archive to disk, no wider open than ``mode``; on failure report it and return False.
+def _sync_tmp_archive(tmpArchive, day, disable_colors=...):
+    """Flush the finished temporary archive to disk; on failure report it and return False.
 
     The caller then puts the folder back and removes the claim, and the temporary archive with it.
     """
     try:
-        made = stat.S_IMODE(os.stat(tmpArchive).st_mode)
-        if made & ~mode:
-            os.chmod(tmpArchive, made & mode)
         _fsync_path(tmpArchive)
         return True
     except OSError as e:
@@ -533,7 +536,7 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     claimedFolder = os.path.join(claim, day)
     try:
         if name == day:
-            os.mkdir(claim, mode)  # it keeps the temporary archive closed while tar writes it
+            os.mkdir(claim, mode)  # on Windows a file made in it is closed by the folder's mode, not by its own
             try:
                 os.rename(folderPath, claimedFolder)
             except OSError:
@@ -547,9 +550,9 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     tmpArchive = os.path.join(claim, day + '.tar.xz.tmp')
     try:
         if os.path.isdir(claimedFolder):
-            if not ((_tar_with_cli(claim, day, tmpArchive, disable_colors)
-                     or _tar_with_tarfile(claimedFolder, day, tmpArchive, disable_colors))
-                    and _sync_tmp_archive(tmpArchive, day, disable_colors, mode)):
+            if not ((_tar_with_cli(claim, day, tmpArchive, disable_colors, mode)
+                     or _tar_with_tarfile(claimedFolder, day, tmpArchive, disable_colors, mode))
+                    and _sync_tmp_archive(tmpArchive, day, disable_colors)):
                 # put the folder back so a later run can retry
                 os.rename(claimedFolder, os.path.join(parent, day))
                 shutil.rmtree(claim, ignore_errors=True)

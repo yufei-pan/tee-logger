@@ -2,6 +2,7 @@
 import os
 import shutil
 import stat
+import tarfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,11 +97,19 @@ def test_a_root_that_is_not_there_ends_the_walk_to_it(monkeypatch):
         raise FileNotFoundError(path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os.path, "exists", lambda path: bool(looks.append(path)))
+        patch.setattr(os.path, "lexists", lambda path: bool(looks.append(path)))
         patch.setattr(os, "makedirs", refuse)
         with pytest.raises(FileNotFoundError) as raised:
             Tee_Logger._make_log_dirs("/a/b", 0o777)
     assert raised.value.args == ("/",) and looks == ["/a", "/"]
+
+
+def test_a_log_folder_that_is_a_link_to_nowhere_is_reported_as_without_the_mode(tmp_path):
+    (tmp_path / "app_log").symlink_to("nowhere")
+    day = str(tmp_path / "app_log" / "2019-01-01")
+    with pytest.raises(FileNotFoundError) as raised:
+        Tee_Logger._make_log_dirs(day, 0o777)
+    assert raised.value.filename == day
 
 
 def test_the_private_fallback_is_closed_whatever_the_mode(tmp_path, monkeypatch, umask):
@@ -157,6 +166,7 @@ def test_an_archive_and_its_claim_are_no_wider_open_than_the_mode(tmp_path, monk
     elif not (shutil.which("tar") and shutil.which("xz")):
         pytest.skip("no tar and xz on PATH")
     folder = _seed(tmp_path / "2019-01-01")
+    folder.chmod(0o700)  # by hand: the claim and the archive follow the mode given, not the folder's
     born.clear()
     assert compress_folder(str(folder), disable_colors=True, **given) is True
     assert list(born.values()) == [claim]
@@ -173,16 +183,33 @@ def test_the_archive_of_a_killed_runs_claim_is_closed_too(tmp_path, umask):
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)
-def test_an_archive_that_cannot_be_closed_puts_the_folder_back(tmp_path, monkeypatch, capsys, umask):
+def test_an_archive_that_cannot_be_made_puts_the_folder_back(tmp_path, monkeypatch, capsys, umask):
     folder = _seed(tmp_path / "2019-01-01")
 
     def refuse(path, mode):
         raise PermissionError("simulated")
 
-    monkeypatch.setattr(Tee_Logger.os, "chmod", refuse)
+    monkeypatch.setattr(Tee_Logger, "_new_file", refuse)
     assert compress_folder(str(folder), disable_colors=True, mode=0o700) is False
     assert [p.name for p in tmp_path.iterdir()] == ["2019-01-01"] and (folder / "a.log").exists()
     assert "simulated" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("backend", ["tar-cli", "tarfile"])
+def test_the_archive_goes_to_a_file_of_its_own(tmp_path, monkeypatch, umask, backend):
+    if backend == "tarfile":
+        monkeypatch.setattr(Tee_Logger.shutil, "which", lambda name: None)
+    claim, other = tmp_path / "2019-01-01.compressing-99999", tmp_path / "other"
+    _seed(claim / "2019-01-01")
+    other.write_text("x")
+    (claim / "2019-01-01.tar.xz.tmp").symlink_to(other)
+    assert compress_folder(str(claim), disable_colors=True, mode=0o700) is True
+    assert other.read_text() == "x" and _mode(other) == 0o644
+    archive = tmp_path / "2019-01-01.tar.xz"
+    assert not archive.is_symlink() and _mode(archive) == 0o600
+    with tarfile.open(str(archive)) as tar:
+        assert sorted(tar.getnames()) == ["2019-01-01", "2019-01-01/a.log"]
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)

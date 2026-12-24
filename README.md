@@ -184,6 +184,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 ## Upgrading to 6.55 from 6.54
 
 - New: `log_dir_mode`, the mode of the folders Tee_Logger makes: with `log_dir_mode=0o700` only their owner can read the logs in them, and the archives it makes of them. A folder that is there keeps its mode, today's too if an earlier run made it: where a program has logged before, run `chmod 700 MyApp_log` once, which closes everything in it. Without the parameter nothing changes.
+- A cleanup writes each archive to a new file that it makes itself. Up to 6.54, where another user could write in the log folder, a link left there could make it write over another file. Nothing to change.
 
 ## Upgrading to 6.54 from 6.53
 
