@@ -9,8 +9,8 @@ State at 2026-12-23: v6.53 is the latest release (6.52's three deferrals). One s
 
 ## Open work
 
-### tee-logger 6.54 (not started)
-- **A program's Ctrl-C can be lost while a compressed log starts its timer thread.** The first record that waits starts that thread inside `emit()`; where the Ctrl-C lands inside `Thread.start()`, Python can put "RuntimeError: release unlocked lock" in place of the `KeyboardInterrupt` (measured in mssh: 1 to 7 of 1,000 signals inside such a start, on every Python), and `emit()`'s `except Exception` prints it and goes on: the program does not end. Once in a log's life, and a few hundred microseconds long; the thread that a day's clean-up starts is the same. State: not started; not run in tee-logger yet, by reading. Where: `emit()` and `_start_background_cleanup()` in src/Tee_Logger.py; mssh 6.81 raises the exit that the error replaced (its `__context__`), a few lines. From: mssh 6.81's fix, 2026-12-23, not asked.
+### tee-logger 6.54
+- **A program's Ctrl-C can be lost while a compressed log starts its timer thread.** The first record that waits starts that thread inside `emit()`; where the Ctrl-C lands inside `Thread.start()`, Python can put "RuntimeError: release unlocked lock" in place of the `KeyboardInterrupt` (measured in mssh: 1 to 7 of 1,000 signals inside such a start, on every Python), and `emit()`'s `except Exception` prints it and goes on: the program does not end. Once in a log's life, and a few hundred microseconds long; the thread that a day's clean-up starts is the same. State: built on feat/654 (0823ef9, 2026-12-23: seen in both places, 61 lost of 43,000 signals in 6.53, none of 45,000 after; the suite green on 3.14, 3.11, 3.9 and 3.6), its review runs. Where: `emit()` and `_start_background_cleanup()` in src/Tee_Logger.py; mssh 6.81 raises the exit that the error replaced (its `__context__`), a few lines. From: mssh 6.81's fix, 2026-12-23, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
