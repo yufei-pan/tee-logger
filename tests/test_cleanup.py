@@ -143,7 +143,8 @@ def test_cleanup_failure_is_reported(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="fake tar is a shell script")
-def test_compress_folder_survives_failing_tar(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ignored", [False, True])
+def test_compress_folder_survives_failing_tar(tmp_path, monkeypatch, ignored):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake_tar = bin_dir / "tar"
@@ -161,7 +162,12 @@ def test_compress_folder_survives_failing_tar(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
     folder = _seed_day(logs, "2019-01-01", text="precious")
 
-    assert compress_folder(str(folder), disable_colors=True) is True
+    # where a program ignores SIGCHLD, Python reads 0 for every child: the empty archive was taken for the day
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN if ignored else signal.SIG_DFL)
+    try:
+        assert compress_folder(str(folder), disable_colors=True) is True
+    finally:
+        signal.signal(signal.SIGCHLD, before)
     assert not folder.exists()
     members = _archive_members(logs / "2019-01-01.tar.xz")
     assert members["2019-01-01/sample_2019-01-01.log"] == b"precious\n"
