@@ -399,6 +399,16 @@ def _recently_written(path, now):
                 pass
     return False
 
+def _make_log_dirs(path, mode):
+    """``os.makedirs(path, exist_ok=True)`` with ``mode``, less the umask, for every folder it makes.
+
+    ``makedirs`` gives its ``mode`` to the last folder alone (from Python 3.7; ``parent_mode`` is new in 3.15).
+    """
+    parent = os.path.dirname(path)
+    if parent != path and not os.path.exists(parent):  # a root (a Windows drive that is not there) is its own parent
+        _make_log_dirs(parent, mode)
+    os.makedirs(path, mode, exist_ok=True)
+
 def _remove_quietly(path):
     try:
         os.remove(path)
@@ -472,19 +482,22 @@ def _fsync_path(path):
     finally:
         os.close(fd)
 
-def _sync_tmp_archive(tmpArchive, day, disable_colors=...):
-    """Flush the finished temporary archive to disk; on failure report it and return False.
+def _sync_tmp_archive(tmpArchive, day, disable_colors=..., mode=0o777):
+    """Flush the finished temporary archive to disk, no wider open than ``mode``; on failure report it and return False.
 
     The caller then puts the folder back and removes the claim, and the temporary archive with it.
     """
     try:
+        made = stat.S_IMODE(os.stat(tmpArchive).st_mode)
+        if made & ~mode:
+            os.chmod(tmpArchive, made & mode)
         _fsync_path(tmpArchive)
         return True
     except OSError as e:
         _report(f'Failed to sync the archive of {day} to disk due to {e}', 'error', disable_colors)
         return False
 
-def compress_folder(folderPath, disable_colors=...):
+def compress_folder(folderPath, disable_colors=..., mode=0o777):
     """Archive a log day-folder to ``YYYY-MM-DD.tar.xz`` next to it and remove the folder.
 
     The folder is first claimed by moving it into ``YYYY-MM-DD.compressing-<pid>/``.
@@ -507,6 +520,8 @@ def compress_folder(folderPath, disable_colors=...):
     Args:
         folderPath: Path to the directory to archive.
         disable_colors: Passed through to status messages on failure.
+        mode: The claim it makes and the archive are no wider open than this (teeLogger
+            passes its ``log_dir_mode``). Default: as the umask makes them.
 
     Returns:
         True if the archive was written, False otherwise.
@@ -518,7 +533,7 @@ def compress_folder(folderPath, disable_colors=...):
     claimedFolder = os.path.join(claim, day)
     try:
         if name == day:
-            os.mkdir(claim)
+            os.mkdir(claim, mode)  # it keeps the temporary archive closed while tar writes it
             try:
                 os.rename(folderPath, claimedFolder)
             except OSError:
@@ -534,7 +549,7 @@ def compress_folder(folderPath, disable_colors=...):
         if os.path.isdir(claimedFolder):
             if not ((_tar_with_cli(claim, day, tmpArchive, disable_colors)
                      or _tar_with_tarfile(claimedFolder, day, tmpArchive, disable_colors))
-                    and _sync_tmp_archive(tmpArchive, day, disable_colors)):
+                    and _sync_tmp_archive(tmpArchive, day, disable_colors, mode)):
                 # put the folder back so a later run can retry
                 os.rename(claimedFolder, os.path.join(parent, day))
                 shutil.rmtree(claim, ignore_errors=True)
@@ -1112,6 +1127,12 @@ class teeLogger:
             writes only on each WARNING and above, once 1 MiB of records is
             waiting, and at close and shutdown. It is taken as a float, so a
             value ``float()`` refuses raises when a compressed log file will use it.
+        log_dir_mode: Mode, less the umask, of every folder teeLogger makes, missing parents
+            too: ``0o700`` keeps the logs in them, and the archives it makes of them,
+            readable by their owner alone. Default ``None``: the umask's. A string is
+            octal (``'0700'``). A value that keeps the owner out is reported at the start,
+            and ``0o700`` is used. A folder that is there keeps its mode, and log files
+            have the umask's.
 
     Examples:
         >>> tl = teeLogger(noLog=True, suppressPrintout=True, programName='doctest')
@@ -1163,7 +1184,7 @@ class teeLogger:
                  deleteLogAfterYears=2, suppressPrintout=..., fileDescriptorLength=15,
                  noLog=False,callerStackDepth=-1,disable_colors=..., encoding = None,
                  in_place_compression = None, collapse_single_day_logs = ...,compression_level=...,
-                 binary_mode = True, flush_interval = 30):
+                 binary_mode = True, flush_interval = 30, log_dir_mode = None):
         """Initialize handlers, log paths, and run log maintenance if needed."""
         if suppressPrintout is ...:
             # determine if we want to suppress printout by if the output is a terminal
@@ -1226,6 +1247,17 @@ class teeLogger:
             except ValueError as e:
                 self._compression_level = None
                 self._diagnose(f'{e}, using {_COMPRESSION_BACKENDS[self.in_place_compression][2]} (the default) instead', 'warning')
+        self._log_dir_mode = 0o777  # all that the umask leaves
+        if log_dir_mode is not None:
+            try:  # a string ('0700' from a config file or the environment) is octal, as chmod reads it
+                mode = int(log_dir_mode, 8) if isinstance(log_dir_mode, str) else int(log_dir_mode)
+            except Exception:
+                mode = 0  # no number
+            # we could not log there, or a slip: 700 is 0o1274. The bits above 0o777 are mkdir's to take or leave
+            if not 0 < mode <= 0o7777 or mode & 0o700 != 0o700:
+                self._diagnose(f'log_dir_mode {log_dir_mode!r} is not between 0o700 and 0o777, using 0o700 instead', 'warning')
+                mode = 0o700  # not the default: it could leave open the logs this was to close
+            self._log_dir_mode = mode
         if not self._try_file_logging(os.path.abspath(systemLogFileDir)):
             self._diagnose('Failed to create log file! Trying a private directory under the system temp dir')
             fallbackDir = _private_fallback_dir(self.disable_colors)
@@ -1270,7 +1302,7 @@ class teeLogger:
         """Point the logger at a log file under ``systemLogFileDir``; return False on failure."""
         self._set_log_paths(systemLogFileDir)
         try:
-            os.makedirs(self.logFileDir, exist_ok=True)
+            _make_log_dirs(self.logFileDir, self._log_dir_mode)
             if self.in_place_compression:
                 handler = _CompressedFileHandler(self.logFileName, self.in_place_compression,
                                                  self._compression_level, self.flush_interval, self.encoding)
@@ -1350,7 +1382,7 @@ class teeLogger:
             self.currentDateTime = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d_%H-%M-%S")
             self._set_log_paths(self.systemLogFileDir)
             try:
-                os.makedirs(self.logFileDir, exist_ok=True)
+                _make_log_dirs(self.logFileDir, self._log_dir_mode)
                 handler.switch_to(self.logFileName, self._diagnose)
             except Exception as e:
                 self.currentDateTime, self.logFileDir, self.logFileName = previous
@@ -1402,7 +1434,7 @@ class teeLogger:
                 action = functools.partial(_remove_path, currentPath)
             elif self.compressLogAfterMonths and kind != '.tar.xz' and age > compressAfter:
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
-                action = functools.partial(compress_folder, currentPath, disable_colors=self.disable_colors)
+                action = functools.partial(compress_folder, currentPath, disable_colors=self.disable_colors, mode=self._log_dir_mode)
             else:
                 continue
             if kind != '.tar.xz' and _recently_written(currentPath, now):

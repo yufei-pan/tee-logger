@@ -86,6 +86,7 @@ tl = teeLogger(noLog=True)
 | `fileDescriptorLength` | `15` | Width of `file:line` in log records |
 | `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and the log is written in utf-8 |
 | `collapse_single_day_logs` | auto | One file per day when compressing in-place |
+| `log_dir_mode` | `None` (the umask's) | Mode, less the umask, of every folder Tee_Logger makes, missing parents too: `0o700` keeps the logs in them, and the archives it makes of them, readable by their owner alone. A string is octal (`'0700'`); a value that keeps the owner out, such as `700` without the `0o`, is reported at the start, and `0o700` is used. A folder that is there keeps its mode, and log files have the umask's. On Windows only `0o700` has an effect, from Python 3.13 (3.12.4, 3.11.10) |
 
 Per-call override: `tl.info('msg', callerStackDepth=3)`.
 
@@ -179,6 +180,10 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.55 from 6.54
+
+- New: `log_dir_mode`, the mode of the folders Tee_Logger makes: with `log_dir_mode=0o700` only their owner can read the logs in them, and the archives it makes of them. A folder that is there keeps its mode, today's too if an earlier run made it: where a program has logged before, run `chmod 700 MyApp_log` once, which closes everything in it. Without the parameter nothing changes.
 
 ## Upgrading to 6.54 from 6.53
 
