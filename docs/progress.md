@@ -9,8 +9,8 @@ State at 2026-12-23: v6.54 is the latest release (a lost Ctrl-C). No next versio
 
 ## Open work
 
-### Full gate under way, then waiting for a cas-toolbox roll-up to pin it
-- **6.54's full gate.** State: under way (2026-12-23): the Mac, CentOS 7 and the released package beside 6.53; main's CI for its push (run 51518684110) is watched. The row closes when a roll-up pins 6.54.
+### Full gate passed, waiting for a cas-toolbox roll-up to pin it
+- **6.54's full gate.** State: passed 2026-12-23 at first runs, no RERUN or FAILED line. Main's CI for its push (run 51518684110) is green in all five jobs at the first attempt. The Mac on 3.11 and on 3.9.6: 354 passed each; CentOS 7 (kernel 3.10.0-1160.119.1, Python 3.11): 369. The released package beside 6.53 on the Mac, CentOS 7, Python 3.14 and 3.6: 2,000 lines a process, one and four at once, in a plain log and every compressed kind, each line once and in order, the same bytes uncompressed; old day folders archived and deleted alike; a forced Ctrl-C or SIGTERM ends the program in all 8 cases on all four, where 6.53 went on in all 8; the upgrade with pip, and simple-iotest with it. The row closes when a roll-up pins 6.54.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
