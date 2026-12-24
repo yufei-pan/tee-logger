@@ -1120,6 +1120,110 @@ def test_a_record_logged_inside_the_flusher_start_leaves_one_flusher(tmp_path, m
     assert not flushers[0].is_alive()  # close() stopped it
 
 
+def _exit_as_start_takes_its_lock_back(monkeypatch, name, exiting):
+    """Raise ``exiting`` in the main thread inside the start() of the thread called ``name``, where a signal handler's
+    exit can land: the wait for the new thread has given up its lock and not taken it back, so Python raises
+    "RuntimeError: release unlocked lock" in the exit's place. The new thread is held until the main thread waits
+    for it, so that wait happens however the two are scheduled."""
+    main = threading.current_thread()
+    real_start, real_bootstrap = threading.Thread.start, threading.Thread._bootstrap_inner
+    release, restore = threading.Condition._release_save, threading.Condition._acquire_restore
+    waiting = threading.Lock()
+    waiting.acquire()
+    starting = []  # the thread of that name, from its start() until the exit is raised
+
+    def start(thread):
+        if thread.name == name:
+            starting.append(thread)
+        real_start(thread)
+
+    def bootstrap(thread):
+        if thread.name == name:
+            waiting.acquire(timeout=10)
+        real_bootstrap(thread)
+
+    def release_save(cond):
+        release(cond)
+        if starting and threading.current_thread() is main:
+            waiting.release()
+
+    def acquire_restore(cond, state):
+        restore(cond, state)
+        if starting and threading.current_thread() is main:
+            starting.clear()
+            release(cond)  # not taken back; and the new thread, which woke this one with the lock held, is done with it
+            raise exiting
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(threading.Thread, "_bootstrap_inner", bootstrap)
+    monkeypatch.setattr(threading.Condition, "_release_save", release_save)
+    monkeypatch.setattr(threading.Condition, "_acquire_restore", acquire_restore)
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+def test_a_ctrl_c_while_the_flusher_starts_comes_out_of_the_log_call(tmp_path, monkeypatch, kind):
+    # 6.53 reported "release unlocked lock" as a logging error and went on: the program told to end did not
+    path = tmp_path / "exit.log.gz"
+    handler = Tee_Logger._CompressedFileHandler(str(path), "gzip", flush_interval=60)
+    logger = logging.Logger("exit-in-start")
+    logger.addHandler(handler)
+    errors = _record_errors(handler)
+    exiting = kind()
+    _exit_as_start_takes_its_lock_back(monkeypatch, "teeLogger-flush", exiting)
+    with pytest.raises(kind) as raised:
+        logger.info("starts the flusher")
+    monkeypatch.undo()
+    assert raised.value is exiting and not errors, errors
+    # the handler is as after any start: its lock free, the flusher running until close()
+    assert _log_in_thread(None, "", log=lambda: logger.info("from another thread"))
+    flusher = handler._flusher
+    assert handler._flusher_stop is not None and flusher.is_alive()
+    handler.close()
+    flusher.join(5)
+    assert not flusher.is_alive()
+    text = read_log_text(path)
+    assert "starts the flusher\n" in text and "from another thread\n" in text, text
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+def test_a_ctrl_c_while_the_cleanup_starts_comes_out_of_the_log_call(tmp_path, monkeypatch, capsys, kind):
+    tl = make_tee_logger(tmp_path)
+    exiting = kind()
+    _past_midnight(monkeypatch, tl, lambda: None)  # the record that crosses midnight starts a cleanup
+    _exit_as_start_takes_its_lock_back(monkeypatch, "teeLogger-cleanup", exiting)
+    with pytest.raises(kind) as raised:
+        tl.info("crosses midnight")
+    monkeypatch.undo()
+    assert raised.value is exiting
+    assert "Failed to start the cleanup" not in capsys.readouterr().err
+    close_tee_logger(tl)
+
+
+def test_a_record_logged_while_handling_a_ctrl_c_reports_a_flusher_that_cannot_start(tmp_path, monkeypatch):
+    # the Ctrl-C being handled is that error's context too: it was not replaced, and is not raised again
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name == "teeLogger-flush":
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    handler = Tee_Logger._CompressedFileHandler(str(tmp_path / "handling.log.gz"), "gzip", flush_interval=60)
+    logger = logging.Logger("start-while-handling")
+    logger.addHandler(handler)
+    errors = _record_errors(handler)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    try:
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        try:
+            logger.info("tidying up")
+        except KeyboardInterrupt:  # caught, or pytest would end the whole run
+            pytest.fail("the Ctrl-C being handled was raised again")
+    handler.close()
+    assert [str(error) for _, error in errors] == ["can't start new thread"], errors
+
+
 _NPROC_SCRIPT = """
 import os, resource, sys, threading
 sys.path[:0] = [SRC, TESTS]
