@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.55'
+version = '6.56'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -1440,6 +1440,9 @@ class teeLogger:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
             elif self.compressLogAfterMonths and kind != '.tar.xz' and age > compressAfter:
+                if not kind and os.path.exists(currentPath + '.tar.xz'):  # unpacked, perhaps one log only: it must not replace the archive
+                    self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
+                    continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
                 action = functools.partial(compress_folder, currentPath, disable_colors=self.disable_colors, mode=self._log_dir_mode)
             else:

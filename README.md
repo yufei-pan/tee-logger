@@ -137,7 +137,7 @@ On initialization and at each midnight rollover, `{programName}_log/` is scanned
 1. **Delete** folders and archives older than `deleteLogAfterYears`
 2. **Compress** folders older than `compressLogAfterMonths` to `.tar.xz`
 
-Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder named like a date that is not one (`2020-13-45`) is skipped, with a message on stderr. The work runs in a background thread (at midnight the scan too); the program exits only after an archive in progress is finished, except one that an `atexit` callback's record starts at midnight (see above). `cleanup_old_logs()` runs the same maintenance synchronously.
+Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder beside its own archive, such as one unpacked to read, is not compressed again. A folder named like a date that is not one (`2020-13-45`) is skipped, with a message on stderr. The work runs in a background thread (at midnight the scan too); the program exits only after an archive in progress is finished, except one that an `atexit` callback's record starts at midnight (see above). `cleanup_old_logs()` runs the same maintenance synchronously.
 
 Compression uses system `tar`+`xz` when available, otherwise Python's `tarfile`. It is safe against crashes and concurrent cleanups: the folder is first renamed to `YYYY-MM-DD.compressing-<pid>/`, the archive is written to a temporary file, flushed to disk (fsync) and renamed into place, the directory is flushed too, and only then is the folder deleted. If archiving or the flush of the archive fails, the folder is put back; if the directory flush fails, the claim stays with the logs in it; a claim left by a crashed process is picked up again after 24 hours.
 
@@ -181,10 +181,15 @@ python src/Tee_Logger.py -V
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
 
+## Upgrading to 6.56 from 6.55
+
+- A day-folder beside its own archive is left alone until it is old enough to be deleted: remove one that you unpacked when you are done with it. If you changed a log in it and want the day archived again, remove the archive instead, once the folder holds the whole day. Up to 6.55 a cleanup archived it over that archive: whoever unpacked one log of an archived day in the log folder, to read it, lost the day's other logs at the program's next start. Nothing to change.
+
 ## Upgrading to 6.55 from 6.54
 
 - New: `log_dir_mode`, the mode of the folders Tee_Logger makes: with `log_dir_mode=0o700` only their owner can read the logs in them, and the archives it makes of them. A folder that is there keeps its mode, today's too if an earlier run made it: where a program has logged before, run `chmod 700 MyApp_log` once, which closes everything in it. Without the parameter nothing changes.
 - A cleanup writes each archive to a new file that it makes itself. Up to 6.54, where another user could write in the log folder, a link left there could make it write over another file. Nothing to change.
+- A `tar` that fails with a message is no longer taken for done in a program that ignores SIGCHLD (some daemons do), where Python cannot read its exit code: with a full disk, a cut archive could take the place of a day's logs. After a `tar` that prints anything on stderr, Python's `tarfile` now makes the archive, with a line on stderr. Nothing to change.
 
 ## Upgrading to 6.54 from 6.53
 
