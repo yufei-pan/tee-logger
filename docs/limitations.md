@@ -262,3 +262,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision 2026-12-04 (C422), option (a), a known limitation (the errors are kept; only
   the size stays at 6.51's). Noted 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the
   6.53 design check found no cure without that loss.
+
+### A Ctrl-C that lands while records are written before a fork is ignored
+- Kind: known limitation
+- What the operator sees: on Python 3.7 and later, a program that forks while a compressed log holds records can ignore a Ctrl-C, or a signal
+  handler's `sys.exit()`. One that lands while the records are written before the fork is reported on stderr ("Exception ignored",
+  `_flush_compressed_logs`) and the program goes on. The records stay with the parent, which writes them later. A second Ctrl-C ends it,
+  unless it lands there too; a service manager that sends one SIGTERM kills it at its timeout. Python's own `logging` does the same for one
+  that lands inside the fork, with or without Tee_Logger. Measured on a program that logs a line and forks for each request without a pause
+  (Python 3.11, 400 runs with one Ctrl-C each): 92 ignored with no compressed log, 143 with xz; at about 45 forks a second with xz, 13.
+- Why: Python drops whatever a fork hook raises, and the write before the fork is what keeps a daemon's first lines.
+- Revisit when: someone's forking program needs a second Ctrl-C, or is killed at its service manager's timeout.
+- Approved: chief's decision C1185, 2026-12-23, not the user's words. To undo, the user says: "tee-logger must raise it at the next log call".

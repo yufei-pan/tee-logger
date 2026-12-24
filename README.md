@@ -59,6 +59,7 @@ Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 - A forked child that leaves with `os._exit` or is killed loses the records it logged since its last write; so can the workers of a Pool ended by `terminate()` (its `with` block). Workers that end normally do not.
 - A program that ends in `os._exit` or an `os.exec*` call without `logging.shutdown()` first can lose, as a killed one does, what was not yet written, warnings that did not go at once included (6.51 wrote each one at once); so can the child of a bare `os.fork()` that imports Tee_Logger only after the fork.
 - On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record. A forked child handed the importer's pid back after the pids wrap can be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
+- On Python 3.7 and later, a Ctrl-C, or a signal handler's `sys.exit()`, that lands while a compressed log's waiting records are written before a fork is ignored: send it again ([known](docs/limitations.md#a-ctrl-c-that-lands-while-records-are-written-before-a-fork-is-ignored)).
 
 Disable file logging:
 
