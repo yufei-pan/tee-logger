@@ -181,13 +181,16 @@ def test_compress_folder_missing_folder_writes_nothing(tmp_path):
     assert list(logs.iterdir()) == []
 
 
-def test_cleanup_resumes_stale_compression_claim(tmp_path):
+@pytest.mark.parametrize("archived", [False, True])
+def test_cleanup_resumes_stale_compression_claim(tmp_path, archived):
     name = "claim_stale"
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
     claim = logs_dir / "2020-06-01.compressing-99999"
     _seed_day(claim, "2020-06-01", text="half-done")
     _backdate(claim, "2020-06-01")
+    if archived:  # a run that crashed with its archive in place: its claim is finished, not left alone as a day-folder is
+        (logs_dir / "2020-06-01.tar.xz").write_bytes(b"")
     tl.cleanup_old_logs()
     assert not claim.exists()
     members = _archive_members(logs_dir / "2020-06-01.tar.xz")
@@ -252,6 +255,27 @@ def test_cleanup_skips_recently_written_folder(tmp_path, setting):
     assert (logs_dir / "2020-06-01" / "sample_2020-06-01.log").read_text() == "still being written\n"
     assert not (logs_dir / "2020-06-01.tar.xz").exists()
     close_tee_logger(tl)
+
+
+def test_a_log_unpacked_beside_its_days_archive_does_not_replace_the_archive(tmp_path):
+    # 6.55 archived the folder with the one log in it, over the archive that held them all
+    tl = make_tee_logger(tmp_path, programName="unpacked", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "unpacked_log"
+    day = _seed_day(logs_dir, "2020-06-01")
+    (day / "other.log").write_text("the rest of the day\n")
+    _backdate(day / "other.log", "2020-06-01")
+    tl.cleanup_old_logs()
+    archive = logs_dir / "2020-06-01.tar.xz"
+    before = archive.read_bytes()
+    assert _archive_members(archive)["2020-06-01/other.log"] == b"the rest of the day\n" and not day.exists()
+    _seed_day(logs_dir, "2020-06-01")  # one of the two, unpacked with the time it had
+    tl.cleanup_old_logs()
+    assert archive.read_bytes() == before and [p.name for p in day.iterdir()] == ["sample_2020-06-01.log"]
+    tl.deleteLogAfterYears = 1
+    tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert not archive.exists() and not day.exists()
+    assert f"Skipping {day} as its archive is there" in Path(tl.logFileName).read_text(encoding="utf-8")
 
 
 # --- the archive is on disk before the logs go (6.45) ---
