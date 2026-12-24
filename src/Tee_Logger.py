@@ -743,6 +743,22 @@ def _compressor(backend, level):
         raise ValueError(f'{backend} refuses compression_level {level!r} ({str(e) or type(e).__name__})') from None
     return compress
 
+def _start_thread(thread):
+    """``thread.start()``, out of which a signal handler's exit comes as itself.
+
+    A Ctrl-C (or a handler's ``sys.exit()``) can land where the wait inside ``start()`` has given up its lock and
+    not taken it back. Python then raises "RuntimeError: release unlocked lock" in place of the exit, which an
+    ``except Exception`` reports and goes on from: the program told to end does not.
+    """
+    handled = sys.exc_info()[1]  # one the caller is handling is the context of any error here: not replaced
+    try:
+        thread.start()
+    except RuntimeError as error:
+        replaced = error.__context__
+        if replaced is not handled and isinstance(replaced, (KeyboardInterrupt, SystemExit)):
+            raise replaced from None
+        raise
+
 # Longest single wait of the background flusher. Event.wait() raises OverflowError for a
 # timeout of threading.TIMEOUT_MAX or more, so a long interval is waited in slices of this
 # length; it is far below TIMEOUT_MAX on every platform.
@@ -866,7 +882,7 @@ class _CompressedFileHandler(_LogFileHandler):
                 if self._flusher_stop is None:
                     self._flusher = thread
                     self._flusher_stop = stop
-                    thread.start()
+                    _start_thread(thread)
         except RecursionError:  # See issue 36272
             raise
         except Exception:
@@ -1427,7 +1443,7 @@ class teeLogger:
             # callbacks): exit cuts it, leaving the day-folder, logs intact, in its .compressing-<pid> claim. Once
             # the claim is _STALE_SECONDS old, a later cleanup judges it by its day's age, as any day-folder:
             # archived once past compressLogAfterMonths (deleted past deleteLogAfterYears).
-            threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup', daemon=False).start()
+            _start_thread(threading.Thread(target=self._background_cleanup, args=(tasks,), name='teeLogger-cleanup', daemon=False))
         except Exception as e:  # out of threads: the next start or midnight tries again
             self._diagnose(f'Failed to start the cleanup of {self.logsDir} ({e})')
 

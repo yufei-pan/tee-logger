@@ -179,6 +179,10 @@ python src/Tee_Logger.py -V
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
 
+## Upgrading to 6.54 from 6.53
+
+- A Ctrl-C, or a signal handler's `sys.exit()`, that landed while Tee_Logger started one of its threads (a compressed log's timer, the cleanup of old logs) could be lost: `release unlocked lock` was reported and the program went on. It now comes out of the call that started the thread. Nothing to change.
+
 ## Upgrading to 6.53 from 6.52
 
 - On Python 3.7 and later, a child forked through `os.fork()` that gets the importer's pid back after the pids wrap (the child of a daemonized program, once its launcher has exited) writes each warning at once, as every other child forked after the import does. 6.52 took it for the importer, so its later warnings could wait, and one that ended in `os._exit` could lose them. On Python 3.6, which has no at-fork hooks, such a child can still be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
