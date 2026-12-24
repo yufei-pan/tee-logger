@@ -2,12 +2,15 @@
 
 Open work lives here and nowhere else (RULES, "Long work: the progress file"). Edit rows in place, in the commit that changes the work.
 
-State at 2026-12-04: v6.53 is the latest release (6.52's three deferrals). Nothing is queued for 6.54: the full-disk cut is a known limitation by the user's answer of 2026-12-04 (Closed), docs only, so no release of its own.
+State at 2026-12-23: v6.53 is the latest release (6.52's three deferrals). One small row is queued for 6.54; and the full-disk cut is a known limitation by the user's answer of 2026-12-04 (Closed), docs only, so no release of its own.
 
 ## Goal
 - 2026-11-05, for every cas tool: "we improve the cas scripts iteratively. feel free to add scope / tasks if when doing some work, you noticed some other thing that can be improved with cas scripts." (the user; no goal for this repo alone is written in the repo)
 
 ## Open work
+
+### tee-logger 6.54 (not started)
+- **A program's Ctrl-C can be lost while a compressed log starts its timer thread.** The first record that waits starts that thread inside `emit()`; where the Ctrl-C lands inside `Thread.start()`, Python can put "RuntimeError: release unlocked lock" in place of the `KeyboardInterrupt` (measured in mssh: 1 to 7 of 1,000 signals inside such a start, on every Python), and `emit()`'s `except Exception` prints it and goes on: the program does not end. Once in a log's life, and a few hundred microseconds long; the thread that a day's clean-up starts is the same. State: not started; not run in tee-logger yet, by reading. Where: `emit()` and `_start_background_cleanup()` in src/Tee_Logger.py; mssh 6.81 raises the exit that the error replaced (its `__context__`), a few lines. From: mssh 6.81's fix, 2026-12-23, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
