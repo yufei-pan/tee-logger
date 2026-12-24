@@ -14,7 +14,10 @@ State at 2026-12-24: v6.55 is the latest release (`log_dir_mode`); 6.56 is being
 - **6.55's full gate.** State: begun 2026-12-24, the day of its release. Done, at first runs: master's CI for its push (run 51666150100), green in all five jobs at the first attempt; the Mac, 417 passed with `xz` and 401 without, on 3.11 and 3.9.6. Left: the EL7 VM on 3.11, real programs beside 6.54, the upgrade from PyPI. If it ends by Sunday 2026-12-27, the week-53 roll-up pins 6.55; if not, 6.54.
 
 ### tee-logger 6.56 (after 6.55)
-- **A small mend in the cleanup.** State: being built (feat/656, 2026-12-24); it is described in the main session's kept notes, and here with its release. From: the last reading of 6.55, 2026-12-24, not asked.
+- **A day-folder beside its own archive is left alone:** whoever unpacked one log of an archived day in the log folder, to read it, lost the day's other logs at the program's next start, as the cleanup archived the folder over the archive (run: five logs became one). In every version so far. State: built and reviewed (2026-12-24), made ready for release. From: work on the cleanup, 2026-12-24, not asked.
+
+### tee-logger 6.57 (after 6.56)
+- **The cleanup makes its archives in the program itself, no longer with the system's `tar`.** State: designed and tried (2026-12-24), to be built. From: a look from the top at the cleanup, 2026-12-24, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
@@ -38,10 +41,10 @@ The user's rulings on how the cas repos are worked, one line each; a line change
   - (1) Asked for by chief, not by you (C1245; to undo: "no parameter for the folders' mode"): the new parameter `log_dir_mode`, for programs whose logs their owner alone should read. Without it, folders and logs are made as before.
   - (2) A log folder that is there already keeps its mode: a program that has logged before runs `chmod 700 MyApp_log` once. The other way, a `chmod` at every start, would undo a mode that somebody set by hand.
   - (3) A value that would keep the owner out (`700` without the `0o`) is reported, and `0o700` is taken: folders that are closed rather than the default's open ones.
-  - (4) Without the parameter too, an archive is never readable by more people than the day folder that it was made of, and it is written to a file that the cleanup makes itself: a link planted at its name is removed, not followed.
+  - (4) With the parameter an archive is no wider open than the folders; without it, as before. In both cases it is written to a file that the cleanup makes itself: a link planted at its name is removed, not followed.
   - (5) Any `tar` that prints something is no longer taken for done: Python's own `tarfile` makes the archive again, with a line on stderr. In a program that ignores SIGCHLD a failed `tar` looked like one that had worked, and the day's logs were deleted.
   - (6) The release was held for a fault of its own that the run on the Mac found: with `xz` installed there, Python's `lzma` module could not read the new archives. The cause was macOS's `tar`; it is mended.
-  - (7) A small mend in the cleanup waits for 6.56, which comes next.
+  - (7) More on the cleanup comes with 6.56 and 6.57.
   - (8) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits); the third, on the security review, found one true thing, which a reader had too.
   - (9) Agents' rule slips, nothing in the repo or on a machine affected: foreground waits, `$(` inside double quotes.
 
