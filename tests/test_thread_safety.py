@@ -1148,10 +1148,11 @@ def _exit_as_start_takes_its_lock_back(monkeypatch, name, exiting):
             waiting.release()
 
     def acquire_restore(cond, state):
+        restore(cond, state)
         if starting and threading.current_thread() is main:
             starting.clear()
+            release(cond)  # not taken back; and the new thread, which woke this one with the lock held, is done with it
             raise exiting
-        restore(cond, state)
 
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr(threading.Thread, "_bootstrap_inner", bootstrap)
