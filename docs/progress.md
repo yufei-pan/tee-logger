@@ -2,7 +2,7 @@
 
 Open work lives here and nowhere else (RULES, "Long work: the progress file"). Edit rows in place, in the commit that changes the work.
 
-State at 2026-12-24: v6.56 is the latest release; 6.57 is in review.
+State at 2026-12-24: v6.57 is the latest release.
 
 ## Goal
 - 2026-11-05, for every cas tool: "we improve the cas scripts iteratively. feel free to add scope / tasks if when doing some work, you noticed some other thing that can be improved with cas scripts." (the user; no goal for this repo alone is written in the repo)
@@ -12,10 +12,13 @@ State at 2026-12-24: v6.56 is the latest release; 6.57 is in review.
 ### Full gate passed, waiting for a cas-toolbox roll-up to pin it
 - **6.54's full gate.** State: passed 2026-12-23 at first runs, no RERUN or FAILED line. Main's CI for its push (run 51518684110) is green in all five jobs at the first attempt. The Mac on 3.11 and on 3.9.6: 354 passed each; CentOS 7 (kernel 3.10.0-1160.119.1, Python 3.11): 369. The released package beside 6.53 on the Mac, CentOS 7, Python 3.14 and 3.6: 2,000 lines a process, one and four at once, in a plain log and every compressed kind, each line once and in order, the same bytes uncompressed; old day folders archived and deleted alike; a forced Ctrl-C or SIGTERM ends the program in all 8 cases on all four, where 6.53 went on in all 8; the upgrade with pip, and simple-iotest with it. The row closes when a roll-up pins 6.54.
 - **6.55's full gate.** State: begun 2026-12-24, the day of its release. Done, at first runs: master's CI for its push (run 51666150100), green in all five jobs at the first attempt; the Mac, 417 passed with `xz` and 401 without, on 3.11 and 3.9.6. Not carried on: 6.56 came the same day and is gated in its place.
-- **6.56's full gate.** State: passed 2026-12-24 at first runs, no RERUN or FAILED line. Released the same day (chief's OK, C1270); master's CI for its push (run 51686991862) is green in all five jobs at the first attempt; the Mac: 419 passed with `xz` and 403 without, on 3.11 and 3.9.6; the EL7 VM on 3.11: 421. The released package beside 6.54 on the Mac, CentOS 7, Python 3.14 and 3.6: 2,000 lines a process, one and four at once, plain and every compressed kind, each line once and in order; old folders archived and deleted alike, the archives read by `tar`, `tarfile` and `lzma`; without `log_dir_mode` the same modes; five logs archived and one unpacked beside them: five are left (6.54: one); the upgrade from PyPI; simple-iotest's own tests (605) beside 6.55. A roll-up may pin 6.56. Should 6.57 be out in time for a full gate by Sunday 2026-12-27, it is pinned in its place.
+- **6.56's full gate.** State: passed 2026-12-24 at first runs, no RERUN or FAILED line. Released the same day (chief's OK, C1270); master's CI for its push (run 51686991862) is green in all five jobs at the first attempt; the Mac: 419 passed with `xz` and 403 without, on 3.11 and 3.9.6; the EL7 VM on 3.11: 421. The released package beside 6.54 on the Mac, CentOS 7, Python 3.14 and 3.6: 2,000 lines a process, one and four at once, plain and every compressed kind, each line once and in order; old folders archived and deleted alike, the archives read by `tar`, `tarfile` and `lzma`; without `log_dir_mode` the same modes; five logs archived and one unpacked beside them: five are left (6.54: one); the upgrade from PyPI; simple-iotest's own tests (605) beside 6.55. A roll-up may pin 6.56.
+- **6.57's full gate.** State: begun 2026-12-24, the day of its release. Done, at first runs, on its code but for a comment: the Mac, 439 passed with `xz` and 434 without, on 3.11 and 3.9.6; CentOS 7 on 3.11, 441 as a user and as root. Left: master's CI for its push (run 51722810961), real programs beside 6.54 and 6.56, the upgrade from PyPI. If it ends by Sunday 2026-12-27, the week-53 roll-up pins 6.57; if not, 6.56.
 
-### tee-logger 6.57 (after 6.56)
-- **The cleanup makes its archives in the program itself, no longer with the system's `tar`.** State: built (feat/657, 2026-12-24), in review. From: a look from the top at the cleanup, 2026-12-24, not asked.
+### tee-logger 6.58 (after 6.57)
+- **More for log folders that other users can write in.** State: not started; a design first, by somebody who has reviewed none of it. From: the reviews of 6.57 and chief's decision C1279, 2026-12-24, not asked.
+- **A large day archived on every core again,** with the system's `xz` first where it is there and Python's `lzma` as the way without it: 6.57 takes one core (500 MB: 203 seconds, where 6.56 took 25 with `xz` 5.6 or later), and a program that ends meanwhile waits for it. The free disk space for the day's `.tar`, and the memory of an `xz` on every core (up to 2 GB), speak against it: to be looked at first; if they weigh more, this row says so and closes. State: not started. From: chief, 2026-12-24.
+- **`cleanup_old_logs()` can raise FileNotFoundError into the program** when another program takes a day away at that instant (seen in random runs alone; 6.56 does it too). State: not started. From: the security review of 6.57 and its run on CentOS 7, 2026-12-24, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
@@ -34,21 +37,18 @@ The user's rulings on how the cas repos are worked, one line each; a line change
 - Issue comments (2026-12-03, the user's pick in chief's dialog, "Yes, on these repos (Recommended)", whose text read "cas comments on and closes issues on your own cas repos: findings and fix versions only, no private detail. If auto mode refuses a comment, it still comes to you."): the main session comments on and closes issues here itself; a refused comment is not retried.
 
 ## Questions waiting for the user
-- Decided and answered questions, and the Calls to confirm of 6.50 and 6.52, are in docs/progress/questions-decided.md (moved there word for word on 2026-12-24). None is open.
+- Decided and answered questions, and the Calls to confirm of 6.50, 6.52 and 6.55, are in docs/progress/questions-decided.md (moved there word for word on 2026-12-24). None is open.
+- **Calls to confirm from 6.57 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) A security mend that nobody asked for by name: it came from the reviews of 6.55 and 6.56. Where other users can write in a log folder of yours, in a folder in it or in the one that holds it, upgrade at once and `chmod 700` the log folder, in a folder that others cannot write in; the upgrade alone does not make such a place safe. README and the notes say so.
+  - (2) Archives are made in the program itself, with Python's `tarfile` and `lzma`, no longer with the system's `tar` and `xz`. The price: one core, about 110 MB of memory, and a large day takes longer where `xz` is 5.6 or later (500 MB: 203 seconds, not 25, on 32 cores). CentOS 7's `xz` uses one core anyway. Chief accepted the price for this release (C1279).
+  - (3) A day's folder that is a link gets no new log: the logger then logs where it logs when it cannot write in a folder. The log folder itself may still be a link.
+  - (4) A log that is written to while a cleanup reads it puts its day back for a later cleanup, with a line on stderr.
+  - (5) Pipes and devices in a day's folder are left out of its archive.
+  - (6) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits); the third found one small true thing.
+  - (7) Agents' rule slips, nothing in the repo or on a machine affected: foreground waits, `$(` inside double quotes.
 - **Calls to confirm from 6.56 (released 2026-12-24; no answer needed unless you would reverse one):**
   - (1) A day-folder that lies beside its own archive is no longer archived. If you unpack a day, change a log in it and want the day archived again, remove its archive once the folder holds the whole day; up to 6.55 that happened by itself, and one log unpacked alone took the place of all the others.
   - (2) `compress_folder()`, called by a program itself, still replaces an archive that is there.
   - (3) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits); the third found one thing, which was wrong.
-- **Calls to confirm from 6.55 (released 2026-12-24; no answer needed unless you would reverse one):**
-  - (1) Asked for by chief, not by you (C1245; to undo: "no parameter for the folders' mode"): the new parameter `log_dir_mode`, for programs whose logs their owner alone should read. Without it, folders and logs are made as before.
-  - (2) A log folder that is there already keeps its mode: a program that has logged before runs `chmod 700 MyApp_log` once. The other way, a `chmod` at every start, would undo a mode that somebody set by hand.
-  - (3) A value that would keep the owner out (`700` without the `0o`) is reported, and `0o700` is taken: folders that are closed rather than the default's open ones.
-  - (4) With the parameter an archive is no wider open than the folders; without it, as before. In both cases it is written to a file that the cleanup makes itself: a link planted at its name is removed, not followed.
-  - (5) Any `tar` that prints something is no longer taken for done: Python's own `tarfile` makes the archive again, with a line on stderr. In a program that ignores SIGCHLD a failed `tar` looked like one that had worked, and the day's logs were deleted.
-  - (6) The release was held for a fault of its own that the run on the Mac found: with `xz` installed there, Python's `lzma` module could not read the new archives. The cause was macOS's `tar`; it is mended.
-  - (7) More on the cleanup comes with 6.56 and 6.57.
-  - (8) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits); the third, on the security review, found one true thing, which a reader had too.
-  - (9) Agents' rule slips, nothing in the repo or on a machine affected: foreground waits, `$(` inside double quotes.
-
 ## Closed
 - Closed rows, one line each, newest first: docs/progress-closed.md.
