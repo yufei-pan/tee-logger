@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.56'
+version = '6.57'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -388,7 +388,7 @@ def _next_midnight(now):
 
 def _recently_written(path, now):
     """Return True if any file under ``path`` was modified within the last day."""
-    if not os.path.isdir(path):
+    if os.path.islink(path) or not os.path.isdir(path):  # (a link can lead to a whole disk)
         return now - os.path.getmtime(path) < _STALE_SECONDS
     for root, _dirs, files in os.walk(path):
         for name in files:
@@ -426,83 +426,108 @@ def _remove_path(path):
     except FileNotFoundError:
         pass
 
-def _new_file(path, mode):
-    """Open a file made here, no wider open than ``mode``: what has its name is removed, never written to."""
-    _remove_quietly(path)
-    return io.open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666 & mode), 'wb')
+# Windows looks no name up in a folder that is held open: there a name is looked up by the folder's path
+_HOLDS_FOLDERS = ({os.open, os.mkdir, os.rename, os.rmdir, os.stat, os.readlink} <= os.supports_dir_fd
+                  and os.listdir in os.supports_fd)
 
-def _tar_with_cli(workDir, day, tmpArchive, disable_colors=..., mode=0o777):
-    """Archive ``workDir/day`` into ``tmpArchive`` with the system ``tar`` and ``xz``."""
-    if os.name == 'nt' or not (shutil.which('tar') and shutil.which('xz')):
-        return False
-    try:
-        with _new_file(tmpArchive, mode) as out:
-            # the file that is its standard output: "-" to GNU tar; the tar of macOS and the BSDs pads that with NULs, behind which
-            # Python's lzma fails, and does not where it is given a name, which /dev/fd/1 is
-            name = '-' if sys.platform.startswith('linux') else '/dev/fd/1'
-            proc = subprocess.run(['tar', '-cJf', name, day], cwd=workDir, stdout=out, stderr=subprocess.PIPE)
-        # (a program that ignores SIGCHLD, or reaps every child itself, reads 0 for a tar that failed)
-        if proc.returncode == 0 and not proc.stderr:
-            return True
-        reason = proc.stderr.decode(errors='replace').strip() or f'exit code {proc.returncode}'
-    except Exception as e:
-        reason = str(e)
-    _remove_quietly(tmpArchive)
-    _report(f'tar failed to compress {day} ({reason}), falling back to python implementation',
-            'warning', disable_colors)
-    return False
+class _Folder:
+    """A folder held open: each name is looked up in this very folder, wherever its path leads by now, and no link is followed.
 
-def _tar_with_tarfile(folder, day, tmpArchive, disable_colors=..., mode=0o777):
-    """Archive ``folder`` as ``day/`` into ``tmpArchive`` with :mod:`tarfile`."""
-    try:
-        with _new_file(tmpArchive, mode) as out, tarfile.open(fileobj=out, mode='w:xz') as tar:
-            tar.add(folder, arcname=day)
-        return True
-    except Exception as e:
-        _remove_quietly(tmpArchive)
-        _report(f'Failed to compress folder {day} due to {e}', 'error', disable_colors)
-        return False
+    Whoever can write in a log folder, or in a folder in it, can put a link in the place of anything there at any
+    moment, so a check of a path holds for that moment only. What works in open folders needs none.
+    """
+    def __init__(self, name, within=None):
+        """``name`` is one in the ``_Folder`` ``within``, or else a path, which is followed: the log folder may be a link."""
+        self.name, self.fd = os.path.join(within.name, name) if within else name, None  # (tarfile asks for both, as of a file)
+        if _HOLDS_FOLDERS:
+            self.fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | (os.O_NOFOLLOW if within else 0), dir_fd=within.fd if within else None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+
+    def fileno(self):
+        return self.fd
+
+    def at(self, name):
+        """``name`` as an ``os`` call takes it beside ``dir_fd=self.fd``."""
+        return os.path.join(self.name, name) if self.fd is None else name
+
+    def names(self):
+        return sorted(os.listdir(self.name if self.fd is None else self.fd))
+
+    def open(self, name, how, mode=0o666):
+        """Open a file: ``how`` is ``'rb'``, or ``'xb+'`` for one made here, never one that is there."""
+        flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)  # (a pipe put in a log's place does not block)
+        return io.open(self.at(name), how, opener=lambda path, more: os.open(path, more | flags, mode, dir_fd=self.fd))
+
+    def move(self, name, to, newName):
+        os.replace(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd)
+
+def _add_to_tar(tar, folder, name, arcname):
+    """Add ``name``, in the ``_Folder`` ``folder``, as ``arcname``: a folder with all that is in it, a link as a link."""
+    found = os.stat(folder.at(name), dir_fd=folder.fd, follow_symlinks=False)
+    if stat.S_ISDIR(found.st_mode):
+        with _Folder(name, folder) as held:
+            tar.addfile(tar.gettarinfo(held.name, arcname, held if _HOLDS_FOLDERS else None))
+            for inner in held.names():
+                _add_to_tar(tar, held, inner, f'{arcname}/{inner}')
+    elif stat.S_ISREG(found.st_mode):
+        with folder.open(name, 'rb') as log:
+            info = tar.gettarinfo(arcname=arcname, fileobj=log)
+            tar.addfile(info, log)
+            if info.isreg() and log.read(1):  # (one cut short raises in addfile)
+                raise OSError(f'{arcname} was written to meanwhile')
+    elif stat.S_ISLNK(found.st_mode):  # gettarinfo() would look it up by its path
+        info = tarfile.TarInfo(arcname)
+        info.type, info.linkname = tarfile.SYMTYPE, os.readlink(folder.at(name), dir_fd=folder.fd)
+        info.mode, info.uid, info.gid, info.mtime = stat.S_IMODE(found.st_mode), found.st_uid, found.st_gid, found.st_mtime
+        tar.addfile(info)
+    # else a pipe, a socket or a device, which holds no log
+
+def _write_tar(claim, day, out, how):
+    # GNU_FORMAT, as GNU tar made them up to 6.56: Python's default from 3.8 is pax, whose long and non-ASCII names not every reader knows
+    # (a whole path for its name: tarfile makes one of the file's, by the current folder, which may have been removed)
+    with tarfile.open(claim.name, how, out, format=tarfile.GNU_FORMAT) as tar:
+        # each read waits for the GIL: beside a busy main thread, 30 MB took 30 s with the 16 KiB that tarfile reads, and 11 s with 1 MiB
+        tar.copybufsize = 1 << 20
+        _add_to_tar(tar, claim, day, day)
+
+def _write_archive(claim, day, tmpArchive, mode):
+    """Archive the folder ``day`` in ``claim`` to ``tmpArchive`` there, a new file no wider open than ``mode``, and flush it to disk."""
+    with claim.open(tmpArchive, 'xb+', 0o666 & mode) as out:
+        if _compression_available('xz'):
+            _write_tar(claim, day, out, 'w:xz')
+        else:  # a Python built without lzma
+            if not shutil.which('xz'):
+                raise OSError('neither the lzma module of Python nor xz is there')
+            # xz reads a file: a child that the program forks meanwhile would keep a pipe to it open, and xz would never end
+            with claim.open(tmpArchive + '.tar', 'xb+', 0o600) as tarred:
+                _write_tar(claim, day, tarred, 'w')
+                tarred.seek(0)
+                proc = subprocess.run(['xz', '-c'], stdin=tarred, stdout=out, stderr=subprocess.PIPE)
+            # a program that ignores SIGCHLD, or reaps every child itself, reads 0 for an xz that failed or was killed;
+            # a whole archive ends in these two bytes, written last
+            out.seek(max(out.seek(0, os.SEEK_END) - 2, 0))
+            if proc.returncode or out.read() != b'YZ':
+                raise OSError(proc.stderr.decode(errors='replace').strip() or f'xz ended early (exit code {proc.returncode})')
+        out.flush()
+        _fsync(out.fileno())
 
 # fsync errors that mean the file system cannot sync (some FUSE and network file systems), not that a sync failed
 _FSYNC_UNSUPPORTED = frozenset([errno.EINVAL, errno.ENOSYS]
                                + [getattr(errno, name) for name in ('ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name)])
 
-def _fsync_path(path):
-    """Flush a file's data, or a directory's entries, to disk; raises OSError when the disk refuses.
-
-    Where the platform or file system cannot sync it (a directory on Windows, ``_FSYNC_UNSUPPORTED``),
-    this does nothing, as before 6.45: compressing must still work there.
-    """
-    isDir = os.path.isdir(path)
-    if isDir and os.name == 'nt':
-        return
-    # a file is opened read-write only because Windows cannot flush a read-only handle
-    flags = (os.O_RDONLY if isDir else os.O_RDWR) | getattr(os, 'O_BINARY', 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as e:
-        if isDir and e.errno in (errno.EACCES, errno.EPERM):
-            return  # a mode 0300 directory we can write to but not open; any other error is real
-        raise
+def _fsync(fd):
+    """Flush a file's data, or a folder's entries, to disk, where the file system can; raises OSError when the disk refuses."""
     try:
         os.fsync(fd)
     except OSError as e:
         if e.errno not in _FSYNC_UNSUPPORTED:
             raise
-    finally:
-        os.close(fd)
-
-def _sync_tmp_archive(tmpArchive, day, disable_colors=...):
-    """Flush the finished temporary archive to disk; on failure report it and return False.
-
-    The caller then puts the folder back and removes the claim, and the temporary archive with it.
-    """
-    try:
-        _fsync_path(tmpArchive)
-        return True
-    except OSError as e:
-        _report(f'Failed to sync the archive of {day} to disk due to {e}', 'error', disable_colors)
-        return False
 
 def compress_folder(folderPath, disable_colors=..., mode=0o777):
     """Archive a log day-folder to ``YYYY-MM-DD.tar.xz`` next to it and remove the folder.
@@ -510,9 +535,9 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     The folder is first claimed by moving it into ``YYYY-MM-DD.compressing-<pid>/``.
     That rename is atomic, so two processes cleaning up at once never archive the
     same folder. The archive is written to a temporary file inside the claim and
-    renamed into place only once complete; only then is the claim removed (via a
-    ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the folder is moved
-    back. ``folderPath`` may also be a claim a crashed process left behind.
+    renamed into place, over one that is there, only once complete; only then is the
+    claim removed (via a ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the
+    folder is moved back. ``folderPath`` may also be a claim a crashed process left behind.
 
     The logs are removed only after the archive's data and its name are on disk: the
     temporary archive is fsynced before it is renamed into place, and the directory
@@ -521,8 +546,9 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     fails, the claim is left as it is; a stale claim is taken over by a later
     cleanup, which archives the folder again.
 
-    Uses ``tar`` and ``xz`` when available on the PATH; otherwise falls back to
-    Python's ``tarfile`` module.
+    A symbolic link in the folder is stored as a link, and nothing behind one is read or
+    moved, whoever puts it there and whenever (except on Windows). The compression is
+    Python's ``lzma``, or the ``xz`` on the PATH in a Python built without it.
 
     Args:
         folderPath: Path to the directory to archive.
@@ -533,57 +559,72 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     Returns:
         True if the archive was written, False otherwise.
     """
-    folderPath = os.path.abspath(folderPath)
-    parent, name = os.path.split(folderPath)
+    parent, name = os.path.split(os.path.abspath(folderPath))
     day = _log_dir_date_key(name)
-    claim = os.path.join(parent, f'{day}.compressing-{os.getpid()}')
-    claimedFolder = os.path.join(claim, day)
+    archive = day + '.tar.xz'
+    claimName = f'{day}.compressing-{os.getpid()}'
+    if name == claimName:  # left by an earlier process with this pid (in a container it is often 1)
+        # renamed all the same, as of two that take a claim over at once only one can; no pid is written with a 0 in front
+        claimName = f'{day}.compressing-0{os.getpid()}'
+    tmpArchive = claimName + '.tmp'  # no other run's: one that was only held up can still be writing in a claim taken over from it
+    deleting = claimName.replace('.compressing-', '.deleting-')
     try:
-        if name == day:
-            os.mkdir(claim, mode)  # on Windows a file made in it is closed by the folder's mode, not by its own
+        with _Folder(parent) as logs:
             try:
-                os.rename(folderPath, claimedFolder)
+                if name == day:
+                    os.mkdir(logs.at(claimName), mode, dir_fd=logs.fd)  # on Windows a file made in it is closed by the folder's mode, not by its own
+                else:
+                    logs.move(name, logs, claimName)  # take over a claim left by a crashed process
             except OSError:
-                os.rmdir(claim)
-                return False  # already gone, or another process claimed it first
-        elif folderPath != claim:
-            os.rename(folderPath, claim)  # take over a claim left by a crashed process
-    except OSError:
-        return False
-    archive = os.path.join(parent, day + '.tar.xz')
-    tmpArchive = os.path.join(claim, day + '.tar.xz.tmp')
-    try:
-        if os.path.isdir(claimedFolder):
-            if not ((_tar_with_cli(claim, day, tmpArchive, disable_colors, mode)
-                     or _tar_with_tarfile(claimedFolder, day, tmpArchive, disable_colors, mode))
-                    and _sync_tmp_archive(tmpArchive, day, disable_colors)):
-                # put the folder back so a later run can retry
-                os.rename(claimedFolder, os.path.join(parent, day))
-                shutil.rmtree(claim, ignore_errors=True)
                 return False
-            os.replace(tmpArchive, archive)
-            _fsync_path(parent)  # an OSError here leaves the claim, with the logs in it
-        elif not os.path.exists(archive):
-            shutil.rmtree(claim, ignore_errors=True)
-            return False
-        deleting = os.path.join(parent, f'{day}.deleting-{os.getpid()}')
-        os.rename(claim, deleting)
-        shutil.rmtree(deleting, ignore_errors=True)
-        return True
+            with _Folder(claimName, logs) as claim:
+                if name == day:
+                    try:
+                        logs.move(day, claim, day)
+                    except OSError:
+                        os.rmdir(logs.at(claimName), dir_fd=logs.fd)
+                        return False  # already gone, or another process claimed it first
+                if day in claim.names():
+                    try:
+                        _write_archive(claim, day, tmpArchive, mode)
+                    except Exception as e:
+                        _report(f'Failed to compress folder {folderPath} due to {str(e) or repr(e)}', 'error', disable_colors)
+                        claim.move(day, logs, day)  # so a later run can retry
+                        shutil.rmtree(claim.name, ignore_errors=True)
+                        return False
+                    claim.move(tmpArchive, logs, archive)
+                    if _HOLDS_FOLDERS:  # (Windows cannot open a folder to sync it)
+                        _fsync(logs.fd)  # an OSError here leaves the claim, with the logs in it
+                archived = archive in logs.names()  # not for a run that ended before it moved the day into its claim
+            logs.move(claimName, logs, deleting)
+        shutil.rmtree(os.path.join(parent, deleting), ignore_errors=True)
+        return archived
     except OSError as e:
-        _report(f'Failed to compress folder {day} due to {e}', 'error', disable_colors)
+        _report(f'Failed to compress folder {folderPath} due to {e}', 'error', disable_colors)
         return False
 
 def _open_append_nofollow(path):
     """Open ``path`` for appending, unbuffered and binary, refusing to follow a symlink or open a non-regular file.
 
     Log paths are predictable, so in a directory other users can write to, a
-    planted symlink would otherwise redirect our writes into any file we can write.
+    planted symlink would otherwise redirect our writes into another file or folder.
     """
     # O_NONBLOCK so a planted FIFO fails instead of blocking forever; a regular file ignores it
     flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
              | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-    fd = os.open(path, flags, 0o666)
+    folder, name = os.path.split(path)
+    if _HOLDS_FOLDERS and _LOG_DIR_RE.match(os.path.basename(folder)):
+        # (O_PATH, on Linux, also opens a folder that we may write in but not list)
+        within = os.open(folder, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(name, flags, 0o666, dir_fd=within)
+        except OSError as e:
+            e.filename = path  # the message names the folder too
+            raise
+        finally:
+            os.close(within)
+    else:
+        fd = os.open(path, flags, 0o666)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path} is not a regular file')
@@ -1090,8 +1131,8 @@ class teeLogger:
     Args:
         systemLogFileDir: Root directory for log folders. If it is not
             writable, falls back to a private ``teeLogger-<uid>`` directory
-            (mode 0700) under the system temp dir. Log files are never opened
-            through a symlink.
+            (mode 0700) under the system temp dir. Neither a log file nor its
+            day's folder is opened through a symlink (except on Windows).
         programName: Stdlib logger name and log file prefix. Defaults to the
             caller's file name without its extension.
         compressLogAfterMonths: Compress day-folders older than this many months
@@ -1433,14 +1474,14 @@ class teeLogger:
             if not os.access(currentPath, os.W_OK):
                 self.info(f'Skipping {currentPath} as it is not writable', callerStackDepth=3)
                 continue
-            if kind.startswith('.deleting-'):
+            if kind.startswith('.deleting-') or kind.startswith('.compressing-') and os.path.islink(currentPath):  # a link is no run's claim
                 tasks.append((currentPath, functools.partial(_remove_path, currentPath)))
                 continue
             if self.deleteLogAfterYears and age > deleteAfter:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
             elif self.compressLogAfterMonths and kind != '.tar.xz' and age > compressAfter:
-                if not kind and os.path.exists(currentPath + '.tar.xz'):  # unpacked, perhaps one log only: it must not replace the archive
+                if os.path.exists(currentPath + '.tar.xz'):  # unpacked, perhaps one log only: it must not replace the archive
                     self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
                     continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
