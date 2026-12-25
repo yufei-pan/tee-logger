@@ -1,3 +1,4 @@
+import errno
 import getpass
 import logging
 import os
@@ -9,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+import Tee_Logger
 from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text
 
 
@@ -213,6 +215,123 @@ def test_a_days_folder_that_is_a_link_gets_no_log(tmp_path, monkeypatch, capsys)
     assert Path(tl.logFileName).parent == today and "after midnight" in Path(tl.logFileName).read_text()
     assert "Failed to roll over" in capsys.readouterr().err
     assert list(elsewhere.iterdir()) == []
+
+
+holds_folders = pytest.mark.skipif(not Tee_Logger._HOLDS_FOLDERS, reason="needs folders held open")
+
+
+def _before_creates_in_held_folders(monkeypatch, act):
+    """Run ``act(real_open, name, flags, folder_fd)`` before each create of a log in a folder held open."""
+    real_open = os.open
+
+    def open_(path, flags, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and flags & os.O_APPEND:
+            act(real_open, path, flags, kwargs["dir_fd"])
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_)
+
+
+@holds_folders
+@pytest.mark.parametrize("when", ["start", "midnight"])
+def test_a_log_that_another_program_creates_at_the_same_moment_is_opened(tmp_path, monkeypatch, capsys, when):
+    # macOS: of two that create one file at once in a folder held open, one can be told there is no such file
+    import datetime
+    import time
+
+    told = []
+
+    def lost(real_open, name, flags, folder):
+        if not told:
+            fd = real_open(name, flags, 0o666, dir_fd=folder)  # the other program's
+            os.write(fd, b"from the other program\n")
+            os.close(fd)
+            told.append(name)
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+
+    later = datetime.date.today() + datetime.timedelta(days=0 if when == "start" else 2)
+    if when == "start":
+        _before_creates_in_held_folders(monkeypatch, lost)
+    tl = make_tee_logger(tmp_path, programName="both")
+    with monkeypatch.context() as patch:
+        if when == "midnight":
+            _before_creates_in_held_folders(patch, lost)
+            now = time.time() + 2 * 86400
+            patch.setattr(time, "time", lambda: now)
+        tl.info("from this program")
+    close_tee_logger(tl)
+    log = Path(tl.logFileName)
+    assert told and log.parent == tmp_path / "both_log" / later.isoformat()
+    assert "from the other program" in log.read_text() and "from this program" in log.read_text()
+    assert capsys.readouterr().err == ""
+
+
+@holds_folders
+def test_a_log_whose_folder_was_removed_fails_after_one_more_try(tmp_path, monkeypatch):
+    day = tmp_path / "gone_log" / "2020-06-01"
+    day.mkdir(parents=True)
+    tried = []
+
+    def removed(real_open, name, flags, folder):
+        tried.append(name)
+        if day.exists():
+            day.rmdir()
+
+    _before_creates_in_held_folders(monkeypatch, removed)
+    with pytest.raises(FileNotFoundError) as failed:
+        Tee_Logger._open_append_nofollow(str(day / "a.log"))
+    assert failed.value.filename == str(day / "a.log") and tried == ["a.log"] * 2
+
+
+@holds_folders
+def test_the_second_try_is_in_the_folder_that_is_held(tmp_path, monkeypatch):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    day = tmp_path / "held_log" / "2020-06-01"
+    day.mkdir(parents=True)
+    told = []
+
+    def moved(real_open, name, flags, folder):
+        if not told:
+            told.append(name)
+            day.rename(day.with_name("moved"))
+            day.symlink_to(elsewhere)
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+
+    _before_creates_in_held_folders(monkeypatch, moved)
+    Tee_Logger._open_append_nofollow(str(day / "a.log")).close()
+    assert list(elsewhere.iterdir()) == [] and (day.with_name("moved") / "a.log").exists()
+
+
+@holds_folders
+def test_an_error_without_a_file_name_keeps_its_own_words(tmp_path, monkeypatch):
+    # a signal handler's own exception, say, that lands in the open
+    (tmp_path / "2020-06-01").mkdir()
+
+    def interrupted(real_open, name, flags, folder):
+        raise TimeoutError("the program's own limit")
+
+    _before_creates_in_held_folders(monkeypatch, interrupted)
+    with pytest.raises(TimeoutError) as failed:
+        Tee_Logger._open_append_nofollow(str(tmp_path / "2020-06-01" / "a.log"))
+    assert str(failed.value) == "the program's own limit"
+
+
+@pytest.mark.skipif(not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")), reason="such a folder cannot be held here")
+def test_a_days_folder_that_can_be_written_but_not_listed_gets_its_log(tmp_path, capsys):
+    import datetime
+
+    day = tmp_path / "unlisted_log" / datetime.date.today().isoformat()
+    day.mkdir(parents=True)
+    day.chmod(0o300)
+    try:
+        tl = make_tee_logger(tmp_path, programName="unlisted")
+        tl.info("in it")
+        close_tee_logger(tl)
+    finally:
+        day.chmod(0o700)
+    assert Path(tl.logFileName).parent == day and "in it" in Path(tl.logFileName).read_text()
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks not asserted on Windows")

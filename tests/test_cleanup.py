@@ -324,16 +324,19 @@ def test_of_two_that_take_a_claim_over_at_once_one_gets_it_with_the_claims_own_p
     logs = tmp_path / "logs"
     claim = logs / f"2019-01-01.compressing-{os.getpid()}"
     _seed_day(claim, "2019-01-01", text="precious")
-    real_fsync, second = os.fsync, []
+    real_fsync, second, claims = os.fsync, [], []
 
     def fsync(fd):
         if not second:  # the first has written its archive, and moves it next
             second.append(None)
+            claims.extend(p.name for p in logs.iterdir())
             second[0] = compress_folder(str(claim), disable_colors=True)
         return real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", fsync)
     assert [compress_folder(str(claim), disable_colors=True)] + second == [True, False]
+    # renamed, to a name that no pid has: with the 0 behind it, the claim of pid 1 would be pid 10's
+    assert claims == [f"2019-01-01.compressing-0{os.getpid()}"]
     assert _archive_members(logs / "2019-01-01.tar.xz")["2019-01-01/sample_2019-01-01.log"] == b"precious\n"
     assert [p.name for p in logs.iterdir()] == ["2019-01-01.tar.xz"]
 
@@ -388,7 +391,7 @@ def test_a_claim_that_cannot_be_read_is_not_taken_for_an_empty_one(tmp_path, mon
         patch.setattr(os.path, "isdir", lambda path: False)  # which says no more of an error
         assert compress_folder(str(folder), disable_colors=True) is False
     assert _held(tmp_path) == [b"precious\n"]
-    assert "Failed to compress folder" in capsys.readouterr().err
+    assert f"Failed to compress folder {folder} due to" in capsys.readouterr().err  # (which of a machine's log folders)
 
 
 def test_cleanup_leaves_fresh_claim_alone(tmp_path):
