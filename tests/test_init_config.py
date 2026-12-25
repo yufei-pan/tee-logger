@@ -11,7 +11,7 @@ from unittest import mock
 import pytest
 
 import Tee_Logger
-from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text
+from log_utils import close_tee_logger, find_log_files, give_away, make_tee_logger, read_log_text
 
 
 def test_nolog_uses_null_handler(tmp_path):
@@ -151,7 +151,7 @@ def test_fallback_refuses_dir_owned_by_another_user(tmp_path, monkeypatch):
     primary, shared = _fallback_setup(tmp_path, monkeypatch)
     private = shared / _private_dir_name()
     private.mkdir(mode=0o700)
-    os.chown(str(private), 65534, 65534)
+    give_away(private, 65534, 65534)
     tl = make_tee_logger(tmp_path, programName="fb_foreign", systemLogFileDir=primary)
     tl.info("must-not-land-in-foreign-dir")
     close_tee_logger(tl)

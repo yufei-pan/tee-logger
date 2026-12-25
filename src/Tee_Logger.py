@@ -23,6 +23,7 @@ See Also:
     README.md for installation, log layout, and maintenance policy.
 """
 import collections
+import contextlib
 import datetime
 import errno
 import os
@@ -45,7 +46,7 @@ import time
 import traceback
 import weakref
 
-version = '6.57'
+version = '6.58'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -389,7 +390,10 @@ def _next_midnight(now):
 def _recently_written(path, now):
     """Return True if any file under ``path`` was modified within the last day."""
     if os.path.islink(path) or not os.path.isdir(path):  # (a link can lead to a whole disk)
-        return now - os.path.getmtime(path) < _STALE_SECONDS
+        try:
+            return now - os.path.getmtime(path) < _STALE_SECONDS
+        except FileNotFoundError:  # another program's cleanup has just taken the day away
+            return False
     for root, _dirs, files in os.walk(path):
         for name in files:
             try:
@@ -425,6 +429,16 @@ def _remove_path(path):
             os.remove(path)
     except FileNotFoundError:
         pass
+
+def _is_regular(fd):
+    """Whether ``fd`` is a regular file; if so its reads and writes wait from now on, as O_NONBLOCK is for its open alone.
+
+    Lustre heeds that flag on a regular file too: a write fails while another program has a group lock on it (``lfs migrate``).
+    """
+    regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    if regular and hasattr(os, 'O_NONBLOCK'):  # (not on Windows)
+        os.set_blocking(fd, True)
+    return regular
 
 # Windows looks no name up in a folder that is held open: there a name is looked up by the folder's path
 _HOLDS_FOLDERS = ({os.open, os.mkdir, os.rename, os.rmdir, os.stat, os.readlink} <= os.supports_dir_fd
@@ -462,22 +476,74 @@ class _Folder:
     def open(self, name, how, mode=0o666):
         """Open a file: ``how`` is ``'rb'``, or ``'xb+'`` for one made here, never one that is there."""
         flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)  # (a pipe put in a log's place does not block)
-        return io.open(self.at(name), how, opener=lambda path, more: os.open(path, more | flags, mode, dir_fd=self.fd))
+        file = io.open(self.at(name), how, opener=lambda path, more: os.open(path, more | flags, mode, dir_fd=self.fd))
+        _is_regular(file.fileno())
+        return file
 
     def move(self, name, to, newName):
         os.replace(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd)
 
-def _add_to_tar(tar, folder, name, arcname):
+def _acl(fd, need):
+    """Whom the ACL of an open file or folder names, its own group too, and whether each has the rights ``need``."""
+    try:
+        acl = os.getxattr(fd, 'system.posix_acl_access') if hasattr(os, 'getxattr') else b''  # (Python has the call on Linux alone)
+    except OSError as e:
+        if e.errno not in (errno.ENODATA, errno.EOPNOTSUPP):  # neither "it has none" nor "the file system has none"
+            return frozenset([(0, object(), False)])  # nobody knows whom it keeps out, and it is like no other: that keeps the archive closed
+        acl = b''
+    # 4 bytes, then 8 for each entry: its kind (2 a user, 4 the own group, 8 another one; the mode tells the rest), its rights, and who
+    return frozenset((acl[i], acl[i + 4:i + 8], acl[i + 2] & need == need) for i in range(4, len(acl), 8) if acl[i] in (2, 4, 8))
+
+def _note_closed(closed, info, fd):
+    """Add what is open as ``fd`` to ``closed`` unless everybody can read it: its owner, and its group, ACL and mode's bits, which say who else can."""
+    need = 5 if info.isdir() else 4  # who can read a folder can list it, and look a name up in it
+    acl, bits = _acl(fd, need), sum(4 << shift for shift in (3, 0) if info.mode >> shift & need == need)
+    if bits != 0o044 or not all(can for _, _, can in acl):
+        closed.add((info.uid, (info.gid, acl, bits)))
+
+def _give(out, uid=-1, gid=-1):
+    """Give the open file ``out`` to a user or a group, where that is allowed: only root may give to any."""
+    has = os.fstat(out)
+    # not where it is theirs already: a systemd unit with SystemCallFilter=~@privileged ends the program at this call, needed or not.
+    # Never to nobody: in a container this can stand for any user or group of the host that the container does not know
+    if (uid, gid) not in ((has.st_uid, -1), (-1, has.st_gid)) and 65534 not in (uid, gid):
+        with contextlib.suppress(OSError):
+            os.fchown(out, uid, gid)
+
+def _open_to_readers(out, made, closed, members):
+    """Open the archive ``out``, until now its owner's alone, to those who can read all that is ``closed`` in it, as far as the mode ``made`` goes.
+
+    Where others are kept out, root gives it to the one owner of what is closed, or of all logs: root archives the logs of others too.
+    Not to one who could not change all that is in it before: that takes the day's folder, the first of ``members``, or every log.
+    """
+    logs = {member.uid for member in members if member.isfile()}
+    owners, readers = {owner for owner, _ in closed} or logs, {readers for _, readers in closed}
+    let = 0 if closed else 0o066
+    if len(readers) == 1:  # (no mode says who can read two that differ)
+        (gid, acl, bits), = readers
+        own = os.fstat(out).st_gid
+        _give(out, gid=gid)
+        if (os.fstat(out).st_gid, _acl(out, 4)) == (gid, acl):  # else the same bits speak of other people
+            let = bits | bits >> 1 if gid == own else bits  # (a group that is new to it gets no right to write)
+    with contextlib.suppress(OSError):  # a file system that keeps no modes
+        os.fchmod(out, made & (0o600 | let))
+    if (closed or made & 0o044 != 0o044) and len(owners) == 1 and owners in (logs, {members[0].uid}):
+        _give(out, *owners)  # last: a root without CAP_FOWNER may not change the mode of a file that is another's
+
+def _add_to_tar(tar, folder, name, arcname, closed):
     """Add ``name``, in the ``_Folder`` ``folder``, as ``arcname``: a folder with all that is in it, a link as a link."""
     found = os.stat(folder.at(name), dir_fd=folder.fd, follow_symlinks=False)
     if stat.S_ISDIR(found.st_mode):
         with _Folder(name, folder) as held:
-            tar.addfile(tar.gettarinfo(held.name, arcname, held if _HOLDS_FOLDERS else None))
+            info = tar.gettarinfo(held.name, arcname, held if _HOLDS_FOLDERS else None)
+            _note_closed(closed, info, held.fd)
+            tar.addfile(info)
             for inner in held.names():
-                _add_to_tar(tar, held, inner, f'{arcname}/{inner}')
+                _add_to_tar(tar, held, inner, f'{arcname}/{inner}', closed)
     elif stat.S_ISREG(found.st_mode):
         with folder.open(name, 'rb') as log:
             info = tar.gettarinfo(arcname=arcname, fileobj=log)
+            _note_closed(closed, info, log.fileno())
             tar.addfile(info, log)
             if info.isreg() and log.read(1):  # (one cut short raises in addfile)
                 raise OSError(f'{arcname} was written to meanwhile')
@@ -488,25 +554,30 @@ def _add_to_tar(tar, folder, name, arcname):
         tar.addfile(info)
     # else a pipe, a socket or a device, which holds no log
 
-def _write_tar(claim, day, out, how):
+def _write_tar(claim, day, out, how, closed):
     # GNU_FORMAT, as GNU tar made them up to 6.56: Python's default from 3.8 is pax, whose long and non-ASCII names not every reader knows
     # (a whole path for its name: tarfile makes one of the file's, by the current folder, which may have been removed)
     with tarfile.open(claim.name, how, out, format=tarfile.GNU_FORMAT) as tar:
         # each read waits for the GIL: beside a busy main thread, 30 MB took 30 s with the 16 KiB that tarfile reads, and 11 s with 1 MiB
         tar.copybufsize = 1 << 20
-        _add_to_tar(tar, claim, day, day)
+        _add_to_tar(tar, claim, day, day, closed)
+        return tar.getmembers()
 
 def _write_archive(claim, day, tmpArchive, mode):
-    """Archive the folder ``day`` in ``claim`` to ``tmpArchive`` there, a new file no wider open than ``mode``, and flush it to disk."""
-    with claim.open(tmpArchive, 'xb+', 0o666 & mode) as out:
+    """Archive the folder ``day`` in ``claim`` to ``tmpArchive`` there, a new file for those who can read all of it, and flush it to disk."""
+    # what the umask, or a default ACL, leaves of ``mode``: asked of an empty file, as the archive itself stays closed until its readers are known
+    with claim.open(tmpArchive + '.mode', 'xb+', 0o666 & mode) as new:
+        made = os.fstat(new.fileno()).st_mode
+    closed = set()  # see _note_closed
+    with claim.open(tmpArchive, 'xb+', 0o600) as out:
         if _compression_available('xz'):
-            _write_tar(claim, day, out, 'w:xz')
+            members = _write_tar(claim, day, out, 'w:xz', closed)
         else:  # a Python built without lzma
             if not shutil.which('xz'):
                 raise OSError('neither the lzma module of Python nor xz is there')
             # xz reads a file: a child that the program forks meanwhile would keep a pipe to it open, and xz would never end
             with claim.open(tmpArchive + '.tar', 'xb+', 0o600) as tarred:
-                _write_tar(claim, day, tarred, 'w')
+                members = _write_tar(claim, day, tarred, 'w', closed)
                 tarred.seek(0)
                 proc = subprocess.run(['xz', '-c'], stdin=tarred, stdout=out, stderr=subprocess.PIPE)
             # a program that ignores SIGCHLD, or reaps every child itself, reads 0 for an xz that failed or was killed;
@@ -515,6 +586,8 @@ def _write_archive(claim, day, tmpArchive, mode):
             if proc.returncode or out.read() != b'YZ':
                 raise OSError(proc.stderr.decode(errors='replace').strip() or f'xz ended early (exit code {proc.returncode})')
         out.flush()
+        if hasattr(os, 'fchown'):  # (not on Windows, whose modes tell nothing)
+            _open_to_readers(out.fileno(), made, closed, members)
         _fsync(out.fileno())
 
 # fsync errors that mean the file system cannot sync (some FUSE and network file systems), not that a sync failed
@@ -554,7 +627,9 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
         folderPath: Path to the directory to archive.
         disable_colors: Passed through to status messages on failure.
         mode: The claim it makes and the archive are no wider open than this (teeLogger
-            passes its ``log_dir_mode``). Default: as the umask makes them.
+            passes its ``log_dir_mode``). Default: as the umask makes them. Nobody can read
+            the archive who could not read all that is in the folder (except on Windows; of
+            ACLs only Linux's POSIX ones count).
 
     Returns:
         True if the archive was written, False otherwise.
@@ -609,7 +684,7 @@ def _open_append_nofollow(path):
     Log paths are predictable, so in a directory other users can write to, a
     planted symlink would otherwise redirect our writes into another file or folder.
     """
-    # O_NONBLOCK so a planted FIFO fails instead of blocking forever; a regular file ignores it
+    # O_NONBLOCK so a planted FIFO fails instead of blocking forever; _is_regular() takes it off a regular file
     flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
              | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
     folder, name = os.path.split(path)
@@ -633,7 +708,7 @@ def _open_append_nofollow(path):
     else:
         fd = os.open(path, flags, 0o666)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        if not _is_regular(fd):
             raise OSError(f'{path} is not a regular file')
         # io.open through this module's own name, as os.fdopen does after an `import io`: a record logged from
         # a __del__ while the interpreter exits (after logging.shutdown closed the file) reopens it, and by
@@ -1319,6 +1394,10 @@ class teeLogger:
             if not fallbackDir or not self._try_file_logging(fallbackDir):
                 self._diagnose('Failed to create a fallback log file, logging to stderr')
                 handler = logging.StreamHandler()
+                # the line end comes with the text: up to Python 3.7.1 emit() writes its terminator by itself,
+                # and another thread's line could land in between
+                handler.terminator = ''
+                handler.format = lambda record: logging.Handler.format(handler, record) + '\n'
                 handler.setFormatter(logging.Formatter(
                     '%(asctime)s [%(levelname)s] [%(callerFileLocation)s] %(message)s',
                 ))
@@ -1475,7 +1554,10 @@ class teeLogger:
                 # handler's did so inside a strptime call of the thread it interrupted, waiting forever for
                 # strptime's module lock; the scan still takes no lock it does not need
                 age = now - datetime.datetime(*map(int, day.split('-'))).timestamp()
-            except (OSError, ValueError) as e:  # ValueError: not a real date, e.g. 2020-13-45
+            # not a real date, e.g. 2020-13-45: no day-folder, left alone as any other name; or a claim that its run has just finished
+            except (ValueError, FileNotFoundError):
+                continue
+            except OSError as e:
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
                 continue
             if not os.access(currentPath, os.W_OK):
@@ -1542,7 +1624,7 @@ class teeLogger:
 
     def cleanup_old_logs(self):
         """Compress or delete day-folders under ``logsDir`` based on age settings (blocking)."""
-        self._run_cleanup_tasks(self._plan_cleanup())
+        self._run_cleanup_tasks(self._scan_for_cleanup())
 
     def log_with_caller_info(self, level, msg, callerStackDepth=..., exc_info=False):
         """Write ``msg`` at ``level`` with abbreviated caller file/line metadata.

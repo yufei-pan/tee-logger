@@ -1,7 +1,9 @@
 import functools
+import io
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -150,6 +152,66 @@ def test_stderr_fallback_handler_is_replaced_on_reinit(tmp_path, monkeypatch, ca
     assert "only-in-file" not in capsys.readouterr().err
     assert all(isinstance(h, logging.FileHandler) for h in tl.logger.handlers)
     close_tee_logger(tl)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="nothing to clear")
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_a_write_to_a_log_waits_where_the_file_system_can_make_it(tmp_path, compression):
+    # Lustre fails a write to a file opened with O_NONBLOCK while another program has a group lock on the file: the record was lost
+    tl = make_tee_logger(tmp_path, programName="waits", in_place_compression=compression)
+    tl.warning("written at once")
+    handler = next(h for h in tl.logger.handlers if isinstance(h, logging.FileHandler))
+    assert os.get_blocking(handler.stream.fileno())
+    close_tee_logger(tl)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs pipes with names")
+@pytest.mark.parametrize("read", [False, True], ids=["nobody reads it", "read"])
+def test_a_pipe_in_a_logs_place_is_refused_at_once(tmp_path, read):
+    pipe = str(tmp_path / "a.log")
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK) if read else None
+    refused = []
+
+    def make():
+        with pytest.raises(OSError) as error:
+            teeLogger.BinFileHandler(pipe, "ab", "utf-8")
+        refused.append(error.value)
+
+    thread = threading.Thread(target=make, daemon=True)
+    thread.start()
+    thread.join(20)
+    if read:
+        os.close(reader)
+    assert len(refused) == 1
+
+
+def test_the_stderr_fallback_writes_a_record_and_its_line_end_at_once(tmp_path, monkeypatch):
+    # up to Python 3.7.1 the standard library's handler writes the line end by itself, and another thread's output could
+    # land between the two
+    import Tee_Logger
+
+    class Stderr(io.StringIO):
+        def write(self, text):
+            writes.append(text)
+            return len(text)
+
+    writes = []
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(blocker / "tmp"))
+    monkeypatch.setattr(sys, "stderr", Stderr())
+    tl = make_tee_logger(tmp_path, programName="whole", systemLogFileDir=str(blocker / "logs"))
+    del writes[:]
+    tl.info("a line")
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        tl.exception("one with a traceback")
+    close_tee_logger(tl)
+    lines = [text for text in writes if text]
+    assert len(lines) == 2 and all(text.endswith("\n") and not text.endswith("\n\n") for text in lines), writes
+    assert "a line\n" in lines[0] and lines[1].endswith("ZeroDivisionError: division by zero\n"), writes
 
 
 # --- a text-mode plain log (binary_mode=False) is encoded in emit() and written unbuffered (6.49) ---

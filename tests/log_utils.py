@@ -1,6 +1,7 @@
 import bz2
 import gzip
 import lzma
+import os
 import threading
 import uuid
 from pathlib import Path
@@ -41,6 +42,15 @@ def close_tee_logger(tl):
             handler.close()
         except Exception:
             pass
+
+
+def give_away(path, uid, gid):
+    """``os.chown()`` as root; the test is skipped where root may not (a container without CAP_CHOWN, or one that knows few ids)."""
+    try:
+        os.chown(str(path), uid, gid)
+    except OSError as e:
+        import pytest  # (here, as the tests' child processes import this file too)
+        pytest.skip("root cannot give a file away here: {}".format(e))
 
 
 def find_log_files(log_root: Path):
