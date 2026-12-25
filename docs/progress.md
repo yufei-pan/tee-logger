@@ -20,6 +20,14 @@ State at 2026-12-24: v6.57 is the latest release.
 - **A large day archived on every core again,** with the system's `xz` first where it is there and Python's `lzma` as the way without it: 6.57 takes one core (500 MB: 203 seconds, where 6.56 took 25 with `xz` 5.6 or later), and a program that ends meanwhile waits for it. The free disk space for the day's `.tar`, and the memory of an `xz` on every core (up to 2 GB), speak against it: to be looked at first; if they weigh more, this row says so and closes. State: not started. From: chief, 2026-12-24.
 - **`cleanup_old_logs()` can raise FileNotFoundError into the program** when another program takes a day away at that instant (seen in random runs alone; 6.56 does it too). State: not started. From: the security review of 6.57 and its run on CentOS 7, 2026-12-24, not asked.
 
+### tee-logger 6.59 (after 6.58)
+- **What a fresh reader found in 6.57's code** (whole, 2026-12-24; a limit cut it short, its report written from what it had read; another reads what was left). Nothing was run: each finding is run first, then mended. All but the third are older than 6.56. State: not started. From: the user, 2026-12-25, typed to chief: "for the reviews and unfinished works, I think we should still finish them."
+  - The log's descriptor stays non-blocking for its whole life: on Lustre, two nodes that log into one file may lose lines (from memory of Lustre; not run). One line ends it; it goes out with 6.58, if that has a round of mends.
+  - A program that logs while Python ends can hang there, very rarely (the thread that flushes a compressed log ends with the handler's lock in its hand).
+  - A cleanup whose look at an archive fails (a network file system) can write a day anew over the archive that is there.
+  - A negative `deleteLogAfterYears` or `compressLogAfterMonths` takes everything, where the operator may mean "never"; each start asks the file system about every dated entry before it knows that it is due; a Ctrl-C at the midnight switch.
+  - What could go: the ladder of short forms for long line numbers; simple-iotest archives files that are compressed already.
+
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
 
