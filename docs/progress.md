@@ -27,6 +27,7 @@ State at 2026-12-24: v6.57 is the latest release.
   - A cleanup whose look at an archive fails (a network file system) can write a day anew over the archive that is there.
   - A negative `deleteLogAfterYears` or `compressLogAfterMonths` takes everything, where the operator may mean "never"; each start asks the file system about every dated entry before it knows that it is due; a Ctrl-C at the midnight switch.
   - What could go: the ladder of short forms for long line numbers; simple-iotest archives files that are compressed already.
+  - From the second reader: a start while the clock is years ahead takes a program's whole log history (the cleanup is to delete nothing when no other day is younger than the limit); without any folder that can be written the logger ends the program in place of logging to stderr; a level name in capitals (`'ERROR'`) is logged as INFO; between two hosts on NFS appends can overwrite each other (a known limitation to propose).
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
