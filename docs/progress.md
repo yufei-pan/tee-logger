@@ -2,7 +2,7 @@
 
 Open work lives here and nowhere else (RULES, "Long work: the progress file"). Edit rows in place, in the commit that changes the work.
 
-State at 2026-12-24: v6.56 is the latest release; 6.57 is being built.
+State at 2026-12-24: v6.56 is the latest release; 6.57 is in review.
 
 ## Goal
 - 2026-11-05, for every cas tool: "we improve the cas scripts iteratively. feel free to add scope / tasks if when doing some work, you noticed some other thing that can be improved with cas scripts." (the user; no goal for this repo alone is written in the repo)
@@ -15,7 +15,7 @@ State at 2026-12-24: v6.56 is the latest release; 6.57 is being built.
 - **6.56's full gate.** State: passed 2026-12-24 at first runs, no RERUN or FAILED line. Released the same day (chief's OK, C1270); master's CI for its push (run 51686991862) is green in all five jobs at the first attempt; the Mac: 419 passed with `xz` and 403 without, on 3.11 and 3.9.6; the EL7 VM on 3.11: 421. The released package beside 6.54 on the Mac, CentOS 7, Python 3.14 and 3.6: 2,000 lines a process, one and four at once, plain and every compressed kind, each line once and in order; old folders archived and deleted alike, the archives read by `tar`, `tarfile` and `lzma`; without `log_dir_mode` the same modes; five logs archived and one unpacked beside them: five are left (6.54: one); the upgrade from PyPI; simple-iotest's own tests (605) beside 6.55. A roll-up may pin 6.56. Should 6.57 be out in time for a full gate by Sunday 2026-12-27, it is pinned in its place.
 
 ### tee-logger 6.57 (after 6.56)
-- **The cleanup makes its archives in the program itself, no longer with the system's `tar`.** State: being built (2026-12-24). From: a look from the top at the cleanup, 2026-12-24, not asked.
+- **The cleanup makes its archives in the program itself, no longer with the system's `tar`.** State: built (feat/657, 2026-12-24), in review. From: a look from the top at the cleanup, 2026-12-24, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
