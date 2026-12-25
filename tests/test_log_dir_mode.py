@@ -1,12 +1,10 @@
 """log_dir_mode: the mode of the folders Tee_Logger makes, and of the archives made of them."""
-import lzma
 import os
 import shutil
 import stat
 import tarfile
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -32,7 +30,7 @@ def born(monkeypatch):
 
     def mkdir(path, *args, **kwargs):
         real_mkdir(path, *args, **kwargs)
-        modes[str(path)] = _mode(path)
+        modes[str(path)] = stat.S_IMODE(os.stat(path, dir_fd=kwargs.get("dir_fd")).st_mode) & 0o777
 
     monkeypatch.setattr(os, "mkdir", mkdir)
     return modes
@@ -157,15 +155,7 @@ def _seed(folder):
 @pytest.mark.parametrize("given, claim, archive", [
     ({}, 0o755, 0o644), ({"mode": 0o700}, 0o700, 0o600), ({"mode": 0o750}, 0o750, 0o640),
 ], ids=["as the umask", "0o700", "0o750"])
-@pytest.mark.parametrize("backend", ["tar-cli", "tarfile", "failing-tar"])
-def test_an_archive_and_its_claim_are_no_wider_open_than_the_mode(tmp_path, monkeypatch, umask, born, backend, given, claim, archive):
-    if backend == "tarfile":
-        monkeypatch.setattr(Tee_Logger.shutil, "which", lambda name: None)
-    elif backend == "failing-tar":
-        monkeypatch.setattr(Tee_Logger.shutil, "which", lambda name: name)
-        monkeypatch.setattr(Tee_Logger.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=2, stderr=b"simulated"))
-    elif not (shutil.which("tar") and shutil.which("xz")):
-        pytest.skip("no tar and xz on PATH")
+def test_an_archive_and_its_claim_are_no_wider_open_than_the_mode(tmp_path, umask, born, given, claim, archive):
     folder = _seed(tmp_path / "2019-01-01")
     folder.chmod(0o700)  # by hand: the claim and the archive follow the mode given, not the folder's
     born.clear()
@@ -178,51 +168,38 @@ def test_an_archive_and_its_claim_are_no_wider_open_than_the_mode(tmp_path, monk
 def test_the_archive_of_a_killed_runs_claim_is_closed_too(tmp_path, umask):
     claim = tmp_path / "2019-01-01.compressing-99999"
     _seed(claim / "2019-01-01")
-    (claim / "2019-01-01.tar.xz.tmp").write_text("half an archive, at 0644")
+    (claim / (claim.name + ".tmp")).write_text("half an archive, at 0644")
     assert compress_folder(str(claim), disable_colors=True, mode=0o700) is True
-    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["2019-01-01.tar.xz"] and _mode(tmp_path / "2019-01-01.tar.xz") == 0o600
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)
 def test_an_archive_that_cannot_be_made_puts_the_folder_back(tmp_path, monkeypatch, capsys, umask):
     folder = _seed(tmp_path / "2019-01-01")
 
-    def refuse(path, mode):
-        raise PermissionError("simulated")
+    def refuse(*args):
+        raise MemoryError  # which says nothing itself
 
-    monkeypatch.setattr(Tee_Logger, "_new_file", refuse)
+    monkeypatch.setattr(Tee_Logger, "_write_archive", refuse)
     assert compress_folder(str(folder), disable_colors=True, mode=0o700) is False
     assert [p.name for p in tmp_path.iterdir()] == ["2019-01-01"] and (folder / "a.log").exists()
-    assert "simulated" in capsys.readouterr().err
+    assert "MemoryError" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)
-@pytest.mark.parametrize("backend", ["tar-cli", "tarfile"])
-def test_the_archive_goes_to_a_file_of_its_own(tmp_path, monkeypatch, umask, backend):
-    if backend == "tarfile":
-        monkeypatch.setattr(Tee_Logger.shutil, "which", lambda name: None)
+@pytest.mark.parametrize("make", [os.symlink, os.link])
+def test_the_archive_goes_to_a_file_of_its_own(tmp_path, umask, make):
+    # what has its name is not written to: the day is put back, and the next run archives it
     claim, other = tmp_path / "2019-01-01.compressing-99999", tmp_path / "other"
     _seed(claim / "2019-01-01")
     other.write_text("x")
-    (claim / "2019-01-01.tar.xz.tmp").symlink_to(other)
-    assert compress_folder(str(claim), disable_colors=True, mode=0o700) is True
-    assert other.read_text() == "x" and _mode(other) == 0o644
-    archive = tmp_path / "2019-01-01.tar.xz"
-    assert not archive.is_symlink() and _mode(archive) == 0o600
-    with tarfile.open(str(archive)) as tar:
-        assert tar.extractfile("2019-01-01/a.log").read() == b"x\n"  # (macOS can add a ._a.log beside it)
-    lzma.decompress(archive.read_bytes())  # (fails on an archive that tar padded with NULs, as macOS's does what goes to "-")
-
-
-@pytest.mark.parametrize("umask", [0o022], indirect=True)
-def test_a_file_put_at_the_archives_name_meanwhile_is_not_written_to(tmp_path, monkeypatch, umask):
-    claim, other = tmp_path / "2019-01-01.compressing-99999", tmp_path / "other"
-    _seed(claim / "2019-01-01")
-    other.write_text("x")
-    (claim / "2019-01-01.tar.xz.tmp").symlink_to(other)
-    monkeypatch.setattr(Tee_Logger, "_remove_quietly", lambda path: None)  # as one put there just after the removal
+    make(str(other), str(claim / f"2019-01-01.compressing-{os.getpid()}.tmp"))
     assert compress_folder(str(claim), disable_colors=True) is False
-    assert other.read_text() == "x" and (tmp_path / "2019-01-01" / "a.log").read_text() == "x\n"
+    assert other.read_text() == "x" and _mode(other) == 0o644
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["2019-01-01", "other"]
+    assert compress_folder(str(tmp_path / "2019-01-01"), disable_colors=True) is True
+    with tarfile.open(str(tmp_path / "2019-01-01.tar.xz")) as tar:
+        assert tar.extractfile("2019-01-01/a.log").read() == b"x\n"
 
 
 @pytest.mark.parametrize("umask", [0o022], indirect=True)

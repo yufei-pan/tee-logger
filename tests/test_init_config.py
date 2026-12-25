@@ -158,7 +158,7 @@ def test_fallback_refuses_dir_owned_by_another_user(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks not asserted on Windows")
 @pytest.mark.parametrize("backend", [None, "gzip", "bz2", "xz", "zstd"])
-def test_log_file_open_does_not_follow_planted_symlink(tmp_path, monkeypatch, backend):
+def test_log_file_open_does_not_follow_planted_symlink(tmp_path, monkeypatch, capsys, backend):
     if backend == "zstd":
         pytest.importorskip("compression.zstd")
     import datetime
@@ -180,6 +180,53 @@ def test_log_file_open_does_not_follow_planted_symlink(tmp_path, monkeypatch, ba
     close_tee_logger(tl)
     assert victim.read_bytes() == b"original\n"
     assert planted.is_symlink()
+    assert f"'{planted}'" in capsys.readouterr().err  # the whole path of the log that it could not open
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks not asserted on Windows")
+def test_a_days_folder_that_is_a_link_gets_no_log(tmp_path, monkeypatch, capsys):
+    import datetime
+    import tempfile
+    import time
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(shared))
+    logs = tmp_path / "day_link_log"
+    logs.mkdir()
+    days = [datetime.date.today() + datetime.timedelta(days=n) for n in (0, 2)]
+    today, later = [logs / day.isoformat() for day in days]
+    today.symlink_to(elsewhere)
+    tl = make_tee_logger(tmp_path, programName="day_link")
+    close_tee_logger(tl)
+    assert tl.systemLogFileDir == str(shared / _private_dir_name())  # as for any folder it cannot log in
+    today.unlink()
+    later.symlink_to(elsewhere)
+    tl = make_tee_logger(tmp_path, programName="day_link")
+    with monkeypatch.context() as patch:
+        now = time.time() + 2 * 86400
+        patch.setattr(time, "time", lambda: now)
+        tl.info("after midnight")
+    close_tee_logger(tl)
+    assert Path(tl.logFileName).parent == today and "after midnight" in Path(tl.logFileName).read_text()
+    assert "Failed to roll over" in capsys.readouterr().err
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks not asserted on Windows")
+def test_a_log_folder_that_is_a_link_is_logged_in_and_cleaned_up(tmp_path):
+    old = tmp_path / "big_disk" / "2020-06-01"
+    old.mkdir(parents=True)
+    (old / "a.log").write_text("x\n")
+    os.utime(str(old / "a.log"), (1591000000, 1591000000))
+    (tmp_path / "moved_log").symlink_to("big_disk")
+    tl = make_tee_logger(tmp_path, programName="moved", compressLogAfterMonths=1)
+    tl.info("on the big disk")
+    close_tee_logger(tl)
+    assert "on the big disk" in (tmp_path / "big_disk" / Path(tl.logFileDir).name / Path(tl.logFileName).name).read_text()
+    assert (tmp_path / "big_disk" / "2020-06-01.tar.xz").exists() and not old.exists()
 
 
 def test_banner_goes_to_stderr(tmp_path, capsys):

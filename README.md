@@ -106,7 +106,7 @@ MyApp_log/
 
 A process that runs past midnight closes its file and continues in the new day's folder; the first line there names the file it continued from. Records logged once Python is finalizing (from a `__del__` at the end of the exit) go to the file in use, past midnight too. An `atexit` callback runs earlier, so its record after midnight still moves to the new day's file, but the exit does not wait for the day's cleanup that starts: an archive cut short leaves its day-folder, logs intact, in a `.compressing-<pid>` folder, which waits for the usual rule below: once it is a day old, a cleanup archives it as any day-folder past `compressLogAfterMonths`.
 
-Log files are opened without following symlinks, so a link planted at a predictable log path cannot redirect writes into another file. Still, avoid pointing `systemLogFileDir` (or running with the default `.`) at a directory other users can write to.
+Neither a log file nor its day's folder is opened through a symlink (except on Windows), so a link planted in the log folder cannot redirect writes to another file or folder (the log folder itself may be a link). Still, avoid pointing `systemLogFileDir` (or running with the default `.`) at a directory other users can write to.
 
 The logger's own messages (the `Log file: …` banner, fallbacks, cleanup failures) go to **stderr**, so they never mix into a tool's piped stdout. The banner is hidden when `suppressPrintout` is on.
 
@@ -139,7 +139,9 @@ On initialization and at each midnight rollover, `{programName}_log/` is scanned
 
 Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder beside its own archive, such as one unpacked to read, is not compressed again. A folder named like a date that is not one (`2020-13-45`) is skipped, with a message on stderr. The work runs in a background thread (at midnight the scan too); the program exits only after an archive in progress is finished, except one that an `atexit` callback's record starts at midnight (see above). `cleanup_old_logs()` runs the same maintenance synchronously.
 
-Compression uses system `tar`+`xz` when available, otherwise Python's `tarfile`. It is safe against crashes and concurrent cleanups: the folder is first renamed to `YYYY-MM-DD.compressing-<pid>/`, the archive is written to a temporary file, flushed to disk (fsync) and renamed into place, the directory is flushed too, and only then is the folder deleted. If archiving or the flush of the archive fails, the folder is put back; if the directory flush fails, the claim stays with the logs in it; a claim left by a crashed process is picked up again after 24 hours.
+Compression runs in the program itself, with Python's `lzma`: on one core, with about 110 MB of memory; a day of 500 MB takes minutes. A Python built without `lzma` uses the system's `xz`, and free disk space for the day's size. A symbolic link in a day's folder is stored as a link, and a cleanup reads, moves and writes nothing behind one in the log folder, whoever puts it there and whenever (except on Windows).
+
+Archiving is safe against crashes and concurrent cleanups: the folder is first renamed to `YYYY-MM-DD.compressing-<pid>/`, the archive is written to a temporary file, flushed to disk (fsync) and renamed into place, the directory is flushed too, and only then is the folder deleted. If archiving or the flush of the archive fails, the folder is put back; if the directory flush fails, the claim stays with the logs in it; a claim left by a crashed process is picked up again after 24 hours.
 
 ## API reference
 
@@ -180,6 +182,13 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.57 from 6.56
+
+- A cleanup reads, moves and writes nothing behind a link in the log folder, also one that is put there while it works. Up to 6.56, where other users could write in the log folder, in a folder in it or in the one that holds it, they could read files that only the user the program runs as can read; a sticky bit on the log folder did not stop them. Where only that user can write in all of these, there is nothing to change. Where others can, the upgrade alone does not make it safe: keep the log folder that user's own and closed (`chmod 700 MyApp_log`), in a folder that others cannot write in. Windows is as before.
+- A day's folder that is a link gets no new log (except on Windows): Tee_Logger then logs as it does where it cannot write. The log folder itself can still be a link.
+- Archives are made in the program itself, no longer with the system's `tar` and `xz`, and hold the same logs. This takes one core and about 110 MB of memory. Where `xz` is 5.6 or later, which used every core, a large day takes longer (500 MB: 203 seconds, not 25, on 32 cores), and a program that ends meanwhile waits for it, as before. A Python built without `lzma` still uses `xz`, and needs free disk space for the day's size while it works. Nothing to change.
+- Three rare states no longer lose a day's logs: an error of a network file system as a cleanup begins; two programs with one pid, in containers that share a log folder, that finish an interrupted cleanup at once; and a system `tar` that is killed without a word in a program that ignores SIGCHLD. A log that is written to while a cleanup reads it now puts its day back for a later cleanup; up to 6.56, lines written then could be lost. Nothing to change.
 
 ## Upgrading to 6.56 from 6.55
 
