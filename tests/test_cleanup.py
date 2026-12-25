@@ -256,6 +256,23 @@ def test_a_day_that_can_be_neither_archived_nor_put_back_stays_in_its_claim(tmp_
     assert {b"precious\n", b"new\n"} <= {p.read_bytes() for p in logs.rglob("*.log")}
 
 
+@pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="nothing to clear")
+def test_the_reads_and_writes_of_a_cleanup_wait_where_the_file_system_can_make_them(tmp_path, monkeypatch, archiver):
+    # Lustre fails those of a file opened with O_NONBLOCK while another program has a group lock on the file
+    folder = _seed_day(tmp_path / "logs", "2019-01-01")
+    waits = {}
+    real_open = Tee_Logger._Folder.open
+
+    def open_(self, name, *args):
+        file = real_open(self, name, *args)
+        waits[name] = os.get_blocking(file.fileno())
+        return file
+
+    monkeypatch.setattr(Tee_Logger._Folder, "open", open_)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert "sample_2019-01-01.log" in waits and len(waits) > 1 and all(waits.values())
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo") or not Tee_Logger._HOLDS_FOLDERS, reason="needs pipes with names")
 @pytest.mark.parametrize("put", ["before", "meanwhile"])
 def test_a_pipe_in_a_day_does_not_hold_the_cleanup_up(tmp_path, monkeypatch, put):
@@ -428,7 +445,8 @@ def test_cleanup_ages_folders_by_name_not_ctime(tmp_path):
     close_tee_logger(tl)
 
 
-def test_cleanup_skips_a_folder_named_after_no_real_date(tmp_path, capsys):
+def test_cleanup_leaves_a_folder_named_after_no_real_date_alone_without_a_word(tmp_path, capsys):
+    # it is no day-folder, as "notes" is none; 6.44 to 6.57 said so on stderr at each start and each midnight
     name = "bad_date"
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
@@ -437,7 +455,7 @@ def test_cleanup_skips_a_folder_named_after_no_real_date(tmp_path, capsys):
     tl.cleanup_old_logs()
     assert (logs_dir / "2020-13-45").is_dir()
     assert (logs_dir / "2020-06-01.tar.xz").exists()  # the rest is still cleaned up
-    assert "2020-13-45" in capsys.readouterr().err
+    assert "2020-13-45" not in capsys.readouterr().err
     close_tee_logger(tl)
 
 
@@ -451,6 +469,63 @@ def test_cleanup_skips_recently_written_folder(tmp_path, setting):
     assert (logs_dir / "2020-06-01" / "sample_2020-06-01.log").read_text() == "still being written\n"
     assert not (logs_dir / "2020-06-01.tar.xz").exists()
     close_tee_logger(tl)
+
+
+@pytest.mark.parametrize("setting", ["compressLogAfterMonths", "deleteLogAfterYears"])
+def test_a_day_that_another_program_takes_away_meanwhile_is_passed_over(tmp_path, monkeypatch, capsys, setting):
+    # 6.57 raised FileNotFoundError into the program, and left the other days undone
+    tl = make_tee_logger(tmp_path, programName="taken", **{setting: 1})
+    logs_dir = tmp_path / "taken_log"
+    first = _seed_day(logs_dir, "2020-06-01")
+    _seed_day(logs_dir, "2020-06-02")
+    real_access = os.access
+
+    def access(path, *args, **kwargs):
+        there = real_access(path, *args, **kwargs)
+        if path == str(first):  # listed, and gone before its files' times are read
+            shutil.rmtree(path)
+        return there
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "access", access)
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert [p.name for p in logs_dir.glob("2020-*")] == ["2020-06-02.tar.xz"] * (setting == "compressLogAfterMonths")
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("work", ["compressing", "deleting"])
+def test_a_claim_that_another_program_finishes_meanwhile_is_passed_over(tmp_path, monkeypatch, capsys, work):
+    tl = make_tee_logger(tmp_path, programName="finished", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "finished_log"
+    claim = _seed_day(logs_dir / f"2020-06-01.{work}-77", "2020-06-01").parent
+    _seed_day(logs_dir, "2020-06-02")
+    real_getmtime = os.path.getmtime
+
+    def getmtime(path):
+        if path == str(claim):  # listed, and gone before its time is read
+            shutil.rmtree(path)
+        return real_getmtime(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "getmtime", getmtime)
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert [p.name for p in logs_dir.glob("2020-*")] == ["2020-06-02.tar.xz"]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_log_folder_that_cannot_be_listed_is_reported_not_raised(tmp_path, monkeypatch, capsys):
+    tl = make_tee_logger(tmp_path, programName="unlisted", compressLogAfterMonths=1)
+
+    def refuse(path):
+        raise PermissionError("simulated")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", refuse)
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert capsys.readouterr().err == f"[ERROR] Failed to scan {tmp_path / 'unlisted_log'} for old logs: simulated\n"
 
 
 def test_a_log_unpacked_beside_its_days_archive_does_not_replace_the_archive(tmp_path):

@@ -1,7 +1,9 @@
-"""log_dir_mode: the mode of the folders Tee_Logger makes, and of the archives made of them."""
+"""log_dir_mode: the mode of the folders Tee_Logger makes; and who can read the archives made of them."""
+import errno
 import os
 import shutil
 import stat
+import struct
 import tarfile
 import time
 from pathlib import Path
@@ -10,7 +12,7 @@ import pytest
 
 import Tee_Logger
 from Tee_Logger import compress_folder
-from log_utils import close_tee_logger, find_log_files, make_tee_logger, read_log_text
+from log_utils import close_tee_logger, find_log_files, give_away, make_tee_logger, read_log_text
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
 
@@ -157,7 +159,6 @@ def _seed(folder):
 ], ids=["as the umask", "0o700", "0o750"])
 def test_an_archive_and_its_claim_are_no_wider_open_than_the_mode(tmp_path, umask, born, given, claim, archive):
     folder = _seed(tmp_path / "2019-01-01")
-    folder.chmod(0o700)  # by hand: the claim and the archive follow the mode given, not the folder's
     born.clear()
     assert compress_folder(str(folder), disable_colors=True, **given) is True
     assert list(born.values()) == [claim]
@@ -211,3 +212,225 @@ def test_the_days_archived_in_an_open_log_folder_are_closed(tmp_path, monkeypatc
     _log_later(tl, monkeypatch, "a hundred days on", days=100)
     assert _mode(logs) == 0o755 and not old_day.exists()
     assert _mode(logs / (old_day.name + ".tar.xz")) == 0o600
+
+
+# --- nobody can read an archive who could not read all that was in the day's folder (6.58) ---
+
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o027], indirect=True)
+@pytest.mark.parametrize("what, mode, readers", [
+    ("a.log", 0o644, 0o044), ("a.log", 0o600, 0), ("a.log", 0o640, 0o040), ("a.log", 0o604, 0o004), ("a.log", 0o400, 0),
+    ("", 0o700, 0), ("sub", 0o750, 0o040), ("sub", 0o744, 0), ("sub", 0o711, 0),  # (a folder's reader needs both its bits)
+], ids=lambda value: value if isinstance(value, str) else oct(value))
+def test_an_archive_is_open_to_those_alone_who_could_read_all_that_is_in_it(tmp_path, umask, what, mode, readers):
+    folder = _seed(tmp_path / "2019-01-01")
+    _seed(folder / "sub")
+    (folder / "b.log").write_text("open to all\n")
+    (folder / "link").symlink_to("b.log")
+    for path, open_ in ((folder, 0o755), (folder / "sub", 0o755), (folder / "sub" / "a.log", 0o644), (folder / "b.log", 0o644), (folder / "a.log", 0o644)):
+        path.chmod(open_)
+    (folder / what).chmod(mode)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    # who cannot read it cannot write it either; who can writes as the umask lets
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o600 | (readers | readers >> 1) & ~umask
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("lzma", [True, False])
+def test_an_archive_is_closed_until_its_readers_are_known(tmp_path, monkeypatch, umask, lzma):
+    if not lzma:
+        if not shutil.which("xz"):
+            pytest.skip("needs xz")
+        monkeypatch.setattr(Tee_Logger, "_compression_available", lambda name: False)
+    folder = _seed(tmp_path / "2019-01-01")
+    (folder / "a.log").chmod(0o640)
+    modes = []
+    real_addfile = tarfile.TarFile.addfile
+
+    def addfile(self, *args):
+        modes.extend(_mode(path) for end in ("tmp", "tar") for path in tmp_path.glob("*/*." + end))
+        return real_addfile(self, *args)
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", addfile)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert modes == [0o600] * (2 if lzma else 4) and _mode(tmp_path / "2019-01-01.tar.xz") == 0o640
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("claim_mode", [0o700, 0o755, 0o777], ids=oct)
+def test_the_archive_of_another_runs_claim_has_this_runs_umask(tmp_path, umask, claim_mode):
+    claim = tmp_path / "2019-01-01.compressing-99999"
+    _seed(claim / "2019-01-01")
+    claim.chmod(claim_mode)
+    assert compress_folder(str(claim), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o644
+
+
+def _refuse(*args):
+    raise OSError(errno.ENOTSUP, "simulated")
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+def test_an_archive_is_made_where_the_file_system_takes_no_mode(tmp_path, monkeypatch, umask):
+    folder = _seed(tmp_path / "2019-01-01")
+    (folder / "a.log").chmod(0o640)
+    monkeypatch.setattr(os, "fchmod", _refuse)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o600
+
+
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+def test_an_archive_that_is_the_logs_owners_already_is_not_given_to_them(tmp_path, monkeypatch, umask):
+    # (a systemd unit with SystemCallFilter=~@privileged ends a program at an fchown, needed or not)
+    folder = _seed(tmp_path / "2019-01-01")
+    (folder / "a.log").chmod(0o640)
+    monkeypatch.setattr(os, "fchown", lambda *args: pytest.fail("fchown was called"))
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o640
+
+
+_AS_ROOT = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="only root can give a file away")
+
+
+@_AS_ROOT
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+def test_an_archive_that_cannot_go_to_the_logs_group_is_open_to_no_other(tmp_path, monkeypatch, umask):
+    folder = _seed(tmp_path / "2019-01-01")
+    (folder / "a.log").chmod(0o640)
+    give_away(folder / "a.log", 0, 2001)
+    monkeypatch.setattr(os, "fchown", _refuse)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == 0o600
+
+
+@_AS_ROOT
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+def test_an_archive_is_open_to_the_logs_group_where_root_may_change_the_mode_of_its_own_files_alone(tmp_path, monkeypatch, umask):
+    # (a root without CAP_FOWNER, as in some containers)
+    folder = _seed(tmp_path / "2019-01-01")
+    (folder / "a.log").chmod(0o640)
+    for path in (folder / "a.log", folder):
+        give_away(path, 1001, 2001)
+    real_fchmod = os.fchmod
+
+    def fchmod(fd, mode):
+        if os.fstat(fd).st_uid != 0:
+            raise PermissionError("simulated")
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    made = (tmp_path / "2019-01-01.tar.xz").stat()
+    assert (made.st_uid, made.st_gid, stat.S_IMODE(made.st_mode)) == (1001, 2001, 0o640)
+
+
+@_AS_ROOT
+@pytest.mark.parametrize("umask, day_of, logs, archive", [
+    (0o022, 1001, [(1001, 2001, 0o644)], (0, 0, 0o644)),  # as ever
+    (0o022, 1001, [(1001, 2001, 0o600)], (1001, 2001, 0o600)),
+    (0o022, 1001, [(1001, 2001, 0o640), (0, 0, 0o644)], (1001, 2001, 0o640)),
+    (0o022, 0, [(1001, 2001, 0o600)], (1001, 2001, 0o600)),
+    (0o022, 0, [(1001, 2001, 0o600), (0, 0, 0o644)], (0, 2001, 0o600)),  # the owner of an archive can change all that is in it
+    (0o022, 1001, [(1001, 2001, 0o640), (1002, 2001, 0o640)], (0, 2001, 0o640)),
+    (0o022, 1001, [(1001, 2001, 0o640), (1001, 2002, 0o640)], (1001, 0, 0o600)),
+    (0o022, 1001, [(1001, 2001, 0o600), (0, 0, 0o600)], (0, 0, 0o600)),
+    (0o022, 65534, [(65534, 65534, 0o640)], (0, 0, 0o600)),  # a container shows every user and group that it does not know as this one
+    (0o002, 1001, [(1001, 2001, 0o640)], (1001, 2001, 0o640)),  # the group could not write them either
+    (0o027, 1001, [(1001, 2001, 0o644)], (1001, 0, 0o640)),  # it is root's umask that closes these two
+    (0o077, 1001, [(1001, 2001, 0o644)], (1001, 0, 0o600)),
+    (0o077, 0, [(1001, 2001, 0o644)], (1001, 0, 0o600)),
+    (0o077, 0, [(1001, 2001, 0o644), (0, 0, 0o644)], (0, 0, 0o600)),
+], ids=["open", "one user's", "one user's and an open one", "in root's folder", "in root's folder and an open one", "a group's", "two groups'", "two users'",
+        "nobody's", "umask 002", "umask 027", "umask 077", "umask 077 in root's folder", "umask 077 in root's folder and one of root's"], indirect=["umask"])
+def test_an_archive_that_root_makes_stays_readable_for_the_owner_of_the_logs(tmp_path, umask, day_of, logs, archive):
+    give_away(tmp_path, 0, 0)  # where $TMPDIR is setgid, the archive has the group of this folder
+    folder = tmp_path / "2019-01-01"
+    folder.mkdir()
+    folder.chmod(0o755)
+    for i, (owner, group, mode) in enumerate(logs):
+        log = folder / "{}.log".format(i)
+        log.write_text("x\n")
+        log.chmod(mode)
+        give_away(log, owner, group)
+    give_away(folder, day_of, 0)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    made = (tmp_path / "2019-01-01.tar.xz").stat()
+    assert (made.st_uid, made.st_gid, stat.S_IMODE(made.st_mode)) == archive
+
+
+_OWNER, _USER, _GROUP, _ANOTHER_GROUP, _MASK, _OTHERS, _NOBODY = 1, 2, 4, 8, 16, 32, 0xFFFFFFFF
+
+
+def _set_acl(path, kind, *entries):
+    """Give ``path`` an ACL of ``(what it is for, rights, whose id)`` entries, as Linux stores it; ``kind`` is access, or default (for what is made in it)."""
+    data = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(str(path), "system.posix_acl_" + kind, data)
+    except OSError as e:
+        pytest.skip("no ACLs on this file system: {}".format(e))
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="Linux's ACLs")
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("what", ["a.log", ""], ids=["a log", "the folder"])
+@pytest.mark.parametrize("group, one_user, one_group, others, archive", [
+    (0, 4, 4, 0, 0o600),  # the mode says 0640, as if its group could
+    (0, 4, 4, 4, 0o600),  # here and in the next two the mode says 0644, as if everybody could
+    (4, 0, 4, 4, 0o600),
+    (4, 4, 0, 4, 0o600),
+    (4, 4, 4, 4, 0o644),
+], ids=["one user and one group more", "its group less", "one user less", "one group less", "everybody"])
+def test_an_archive_is_as_closed_as_the_acl_of_what_is_in_it(tmp_path, umask, what, group, one_user, one_group, others, archive):
+    folder = _seed(tmp_path / "2019-01-01")
+    entries = [(_OWNER, 6, _NOBODY), (_USER, one_user, 1001), (_GROUP, group, _NOBODY), (_ANOTHER_GROUP, one_group, 2001),
+               (_MASK, 4, _NOBODY), (_OTHERS, others, _NOBODY)]
+    if not what:  # who can read a folder can enter it too
+        entries = [(kind, rights | rights >> 2, who) for kind, rights, who in entries]
+    _set_acl(folder / what, "access", *entries)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == archive
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="Linux's ACLs")
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("one_user, one_log, archive", [
+    (5, "has it too", 0o660),  # as ever: the logs and the archive have the folder's ACL alike
+    (5, "has none", 0o600),
+    (5, "names another user", 0o600),
+    (5, "is older, and so is the day", 0o600),  # the archive alone has it
+    (4, "has it too", 0o600),  # who can read each log, but enter no folder
+], ids=["alike", "a log lacks it", "a log names another user", "the day lacks it", "no way into the folder"])
+def test_an_archive_in_a_folder_with_a_default_acl(tmp_path, umask, one_user, one_log, archive):
+    logs = tmp_path / "logs"
+    folder = logs / "2019-01-01"
+    if one_log == "is older, and so is the day":
+        (_seed(folder) / "a.log").chmod(0o640)
+    else:
+        logs.mkdir()
+    _set_acl(logs, "default", (_OWNER, 7, _NOBODY), (_USER, one_user, 1001), (_GROUP, 5, _NOBODY), (_MASK, 7, _NOBODY), (_OTHERS, 0, _NOBODY))
+    if not folder.exists():
+        _seed(folder)
+    if one_log == "has none":
+        (tmp_path / "b.log").write_text("x\n")
+        (tmp_path / "b.log").chmod(0o640)
+        (tmp_path / "b.log").rename(folder / "b.log")
+    elif one_log == "names another user":
+        _set_acl(folder / "a.log", "access", (_OWNER, 6, _NOBODY), (_USER, one_user, 1002), (_GROUP, 5, _NOBODY), (_MASK, 6, _NOBODY), (_OTHERS, 0, _NOBODY))
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(logs / "2019-01-01.tar.xz") == archive
+
+
+@pytest.mark.skipif(not hasattr(os, "getxattr"), reason="Linux's ACLs")
+@pytest.mark.parametrize("umask", [0o022], indirect=True)
+@pytest.mark.parametrize("code, archive", [(errno.ENODATA, 0o644), (errno.EOPNOTSUPP, 0o644), (errno.EIO, 0o600)], ids=["none", "not supported", "not read"])
+def test_an_acl_that_cannot_be_read_closes_the_archive(tmp_path, monkeypatch, capsys, umask, code, archive):
+    folder = _seed(tmp_path / "2019-01-01")
+    real_getxattr = os.getxattr
+
+    def getxattr(fd, name):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return real_getxattr(fd, name)
+        raise OSError(code, os.strerror(code))  # of the log, and of the archive
+
+    monkeypatch.setattr(os, "getxattr", getxattr)
+    assert compress_folder(str(folder), disable_colors=True) is True
+    assert _mode(tmp_path / "2019-01-01.tar.xz") == archive and capsys.readouterr().err == ""

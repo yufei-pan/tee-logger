@@ -4,57 +4,44 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### Frequent flushes make compressed logs larger
 - Kind: known limitation
-- What the operator sees: each flush of a compressed log is compressed on its own (a gzip member, an xz or
-  bz2 stream, a zstd frame), so it does not use what earlier batches held, and carries a header of its own.
-  A log is written at most `flush_interval` seconds after a record, at once for a WARNING or higher when
-  none was written at once in the last `flush_interval` seconds (for each one, as 6.51 did, in a child
-  forked after Tee_Logger was imported (on 3.6, one handed the importer's pid back may not: see the 3.6
-  entry below), a multiprocessing worker, once the flusher thread could not be started, and with an
-  infinite or NaN interval), before a fork (3.7+), and at exit. So a run
-  that is killed, or that ends in `os._exit` or an `os.exec*` call (which run no exit hook either; see the
-  entry on them below), keeps its first warning or error and everything before it, but can lose what was
-  not yet written when it ended, warnings and errors that did not go at once included: while the flusher
-  thread runs, at most its last `flush_interval` seconds of records; with an infinite or NaN interval, or
-  once the thread could not be started, what was logged since the last write.
-  Measured on the issue's workload, 48 short runs that append to one day's file, each logging 200 INFO and
-  50 ERROR lines (Python 3.11, bytes a run with xz, bz2 and gzip): 6.52 made 1,176, 1,480 and 2,089; 6.40,
-  which wrote one stream a run, 933, 1,280 and 4,327; 6.51, which wrote each WARNING or higher at once,
-  11,618, 12,581 and 9,185. For xz that is 1.2 to 1.3 times 6.40's, where 6.51 made 11 to 12 times: of
-  three runs, two agreed within 0.5% (these figures are one of them), and the first, with other log lines,
-  gave 1.21 and 11 times. With the 50 errors spread over a run of a minute, an xz log made 2,247 bytes a
-  run against 6.40's 1,419, about 1.6 times (6.51: 13,021). In a child forked after the import or a
-  multiprocessing worker, which write each WARNING or higher at once, such a log keeps 6.51's size, about
-  12 times 6.40's for xz at 50 errors a run (see the entry on them below). With
-  `flush_interval=0` each record is a member of its own: on 60,000 lines logged by one process, a gzip log
-  is 4 to 19 times as large as with the default 30 s and an xz log 6 to 118 times (lines that each hold a
-  random id, and lines alike but for a counter; Python 3.11 and 3.14), and xz takes about 0.24 ms of CPU a
-  record, 20 to 35 times as much as with the default 30 s. Records still waiting when the process forks are
-  written just before the fork (Python 3.7 and later; 3.6 has no at-fork hooks), so a program that forks
-  often while records wait gets one more member per fork: a gzip log 8.6 times the size for a loop that
-  forks once per request and logs one INFO line each (2,000 forks). A long-running process that logs a
-  line every few seconds gets a member every `flush_interval` from the timer: one line every 2 s for 2
-  hours made 73,344 bytes of xz, about 5.7 times 6.40's 12,908 (6.51: 73,140), under 1 MB a day; a larger
-  `flush_interval` makes fewer members.
-- Why: a whole gzip member (xz or bz2 stream, zstd frame) per flush is what keeps the file readable when a
-  run is killed and the next one appends to the same day's file, when two processes write it, and after a
-  short write on a full disk (by one writer: for several fast ones, see "On a full disk, a write's cut can
-  damage or remove another process's write" below). A stream kept open across flushes cannot give that: 6.43's left the rest of the
-  day unreadable in all three cases. The write before a fork keeps a daemon's first lines: its parent
-  leaves with `os._exit`, and after the fork the records would otherwise be left to it, or written twice.
-- Revisit when: a program that forks often, or whose log is written often, needs smaller compressed logs.
-- Approved: 2026-10-24, the user chose "Whole members (Recommended)": a member per write for gzip and zstd,
-  with each WARNING or higher written at once (that entry measured those two; xz and bz2 already wrote a
-  stream per write). The fork part: 2026-10-28, the user chose "Add it to the entry (Recommended)". The
-  first WARNING or higher written at once and later ones waiting (6.52): 2026-12-03, the user chose "First
-  error at once (Recommended)", "Only the first warning or error after a quiet flush_interval (30 s) is
-  written at once; later ones wait up to 30 s like INFO lines", whose text gave the size on the issue's
-  workload (1.2 times 6.40's), not with the errors spread over a minute. Counting the quiet interval from
-  the last write made at once, so that warnings that keep coming get one write at once per
-  `flush_interval`, is our reading, not the pick's words. The loss at a program's own `os._exit` or
-  `os.exec*`, and in a child forked before the import: chief's decision 2026-12-03 (C418), the entry on
-  them below. The size in forked children and workers: chief's decision 2026-12-04 (C422), the entry on
-  them below. The slow long-running logger's figure and the `flush_interval` knob: chief's decision
-  2026-12-04 (C424).
+- What the operator sees: each flush of a compressed log is a whole gzip member (xz or bz2 stream, zstd frame) with a
+  header of its own, compressed without what earlier batches held. While records wait, a log is flushed every
+  `flush_interval` seconds (30 by default), at once for a WARNING or higher when none went at once in that time, before
+  each fork (Python 3.7 and later) and at exit. The size beside 6.40's, which wrote one stream a run:
+
+  | What logs | Size |
+  |---|---|
+  | 48 short runs that append to one day's file, 200 INFO and 50 ERROR lines each (the issue's workload) | xz 1.2 to 1.3 times (1,176 bytes a run, 6.40 933), bz2 1.2 times, gzip half |
+  | Such runs with the errors spread over a minute | xz 1.6 times |
+  | One line every 2 s for 2 hours | xz 5.7 times (73,344 bytes; under 1 MB a day) |
+  | A child forked after Tee_Logger was imported, or a multiprocessing worker, which writes each WARNING or higher as a member of its own (so does a logger with an infinite or NaN interval, or without its flusher thread) | xz about 12 times at 50 errors a run (a `with Pool(4)` run of 200 INFO and 50 ERROR lines: 11.3 KB; zstd 7.9 KB) |
+
+  And beside the same log at the default 30 s: `flush_interval=0`, a member a record, makes a gzip log 4 to 19 times and
+  an xz log 6 to 118 times the size (60,000 lines, from varied to alike; about 0.24 ms of CPU a record with xz), and a
+  larger `flush_interval` makes fewer members; a program that forks once per request and logs one line each makes a gzip
+  log 8.6 times the size.
+  A program that imports Tee_Logger and then daemonizes is a child forked after the import (the table's last row) for its
+  whole life (50 errors: 3,996 bytes of gzip, not 363); importing it after the forks gives the smaller log.
+- Why: a whole member per flush keeps the file readable when a run is killed and the next one appends to it, when two
+  processes write it, and after a short write on a full disk by one writer. A stream kept open across flushes, as 6.43's,
+  left the rest of the day unreadable in all three. The write before a fork keeps a daemon's first lines, as its parent
+  leaves with `os._exit`. Children and workers write each warning at once because they end without exit hooks in normal
+  runs (`os._exit`, a Pool's `terminate()`): on a build that made them wait, Pool runs kept 71 to 328 of 600 errors, all
+  with exit code 0. Nothing a handler can look at tells a daemon from such a child.
+- Revisit when: a program that forks often, or whose log is written often, needs smaller compressed logs; or someone's
+  Pool or pre-fork program has compressed logs too large from its children's warnings.
+- Approved: 2026-10-24, the user chose "Whole members (Recommended)": a member per write for gzip and zstd, with each
+  WARNING or higher written at once (that entry measured those two; xz and bz2 already wrote a stream per write). The fork
+  part: 2026-10-28, the user chose "Add it to the entry (Recommended)". The first WARNING or higher written at once and
+  later ones waiting (6.52): 2026-12-03, the user chose "First error at once (Recommended)", "Only the first warning or
+  error after a quiet flush_interval (30 s) is written at once; later ones wait up to 30 s like INFO lines", whose text
+  gave the size on the issue's workload (1.2 times 6.40's), not with the errors spread over a minute. Counting the quiet
+  interval from the last write made at once, so that warnings that keep coming get one write at once per
+  `flush_interval`, is our reading, not the pick's words. The size in forked children and workers: chief's decision
+  2026-12-04 (C422), not the user's words, option (a), a known limitation (the errors are kept; only the size stays at
+  6.51's). Noted 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the 6.53 design check found no cure
+  without that loss. The slow long-running logger's figure and the `flush_interval` knob: chief's decision 2026-12-04
+  (C424).
 
 ### A record or batch that cannot be written is lost
 - Kind: known limitation
@@ -113,7 +100,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   character the encoding cannot hold is escaped (`namereplace`). With `binary_mode=False`, 6.43 wrote it
   through a text layer instead: `\r\n` line ends on Windows, and a record with such a character was dropped
   with a logging error.
-- Why: batches are compressed as bytes; a text layer per batch is code for no gain a reader would notice.
+- Why: a compressed log keeps a record whose character the encoding cannot hold, escaped, where a text log drops it with a
+  logging error. What is missing is only the platform's line ends, which differ on Windows alone. (Since 6.49 ending
+  this needs no text layer, only the text mode's encoding, which would drop such records again.)
 - Revisit when: someone needs `\r\n` line ends inside compressed logs.
 - Approved: 2026-10-24, the user chose "Whole members (Recommended)", whose question named this.
 
@@ -128,45 +117,41 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone hits it.
 - Approved: 2026-10-24, the user chose "Known limitation (Recommended)".
 
-### The stderr fallback can split a line on Python 3.6 and 3.7.0 to 3.7.1
-- Kind: known limitation
-- What the operator sees: only when neither the log directory nor the private fallback directory can be
-  written, so records go to stderr, and only on Python 3.6 and 3.7.0 to 3.7.1: the stdlib handler writes a
-  record and its newline separately (3.7.2 and later write both at once), so another thread's stderr output
-  can land between them. 6.43 wrote both at once.
-- Why: a 15-line handler subclass, for two end-of-life Pythons, in a fallback behind two failures.
-- Revisit when: someone hits it.
-- Approved: 2026-10-24, the user chose "Drop it (Recommended)".
-
 ### A day-folder named after no real date is never cleaned up
 - Kind: known limitation
-- What the operator sees: a folder under `{programName}_log/` whose name looks like a date but is not one
-  (`2020-13-45`) is never archived or deleted, and each start and each midnight print
-  `[ERROR] Failed to get the age of 2020-13-45 (...), skipping` on stderr. 6.43 aged such a folder by its
-  mtime or ctime. Neither teeLogger nor our tools make such names.
+- What the operator sees: a folder under `{programName}_log/` whose name looks like a date but is not one (`2020-13-45`)
+  is never archived or deleted. 6.43 aged such a folder by its mtime or ctime, and 6.44 to 6.57 said on stderr, at each
+  start and each midnight, that they skip it. Neither teeLogger nor our tools make such names.
 - Why: the fallback was a second way to age a folder, for names only a person or another tool could make.
 - Revisit when: something makes such folders.
 - Approved: 2026-10-28, the user chose "Skip it (Recommended)".
 
-### A forked child that leaves with os._exit or is killed loses its last records
+### Records that wait are lost when a process ends without its exit hooks
 - Kind: known limitation
-- What the operator sees: a child forked after Tee_Logger was imported that logs through a compressed
-  logger loses the records it logged since its last write (up to `flush_interval` seconds of records below
-  WARNING; for a child forked before the import, see the entry on `os._exit` below) when it leaves with
-  `os._exit` (a child of a bare `os.fork()`) or is killed. That includes the workers a Pool's `terminate()`
-  kills, which is what `with Pool() as p:` does on exit: those that have not ended yet lose their unwritten
-  records, whatever the start method. multiprocessing workers that end normally (a `Process`, or a Pool
-  closed with `close()` and `join()`) write them through an exit finalizer, with `fork`, `forkserver` and
-  `spawn` alike. On Python 3.12 and older such a worker runs its exit finalizers before it waits for its
-  own non-daemon threads, so what those threads log below WARNING after the worker's target has returned is
-  lost too. 6.43 lost all of these, and its fork children corrupted gzip and zstd logs.
-- Why: `os._exit` skips every exit hook, and `terminate()` sends SIGTERM. The only cure, writing every
-  record of a worker at once, costs worker records 3 times the size with gzip or zstd, and about 1 ms of CPU
-  and 8 - 11 times the size per record with xz or bz2.
-- Revisit when: a program needs the last records of its fork Pool workers or hand-written fork children.
-- Approved: 2026-10-28, the user chose "Flush at worker exit (Recommended)", then, told about `terminate()`,
-  "Keep the exit flush (Recommended)", and "Add it to the entry (Recommended)" for the worker threads on
-  3.12 and older.
+- What the operator sees: a process with a compressed log that is killed, or that ends in `os._exit` or an `os.exec*`
+  call, loses what waited to be written: at most its last `flush_interval` seconds of records (30 by default); with an
+  infinite or NaN interval, or where the flusher thread could not be started, all since the last write. Its first WARNING
+  or higher is on disk with everything before it; from 6.52 the warnings and errors that followed within the interval can
+  be among the lost (measured: 5 INFO and 3 ERROR lines, then `os._exit(0)`: 6.51 kept 3 errors, 6.52 keeps 1).
+  `logging.shutdown()` before an `os._exit` or `os.exec*` call keeps them all.
+  - A child forked after Tee_Logger was imported, a multiprocessing worker, and a logger with an infinite or NaN interval
+    or without its flusher thread write each WARNING or higher at once, so they lose only records below it: among them a
+    bare `os.fork()`'s child that leaves with `os._exit`, and the workers that a Pool's `terminate()` kills, whatever the
+    start method, which is what the end of a `with Pool() as p:` block does. A bare fork's child that imports Tee_Logger
+    only after the fork is told from a new process by nothing, and can lose warnings too (so can, on Python 3.6, a child
+    handed the importer's pid back: see the 3.6 entry).
+  - Workers that end normally (a `Process`, a Pool closed with `close()` and `join()`) write everything, with `fork`,
+    `forkserver` and `spawn` alike, but for what a worker's own non-daemon threads log below WARNING after its target has
+    returned, on Python 3.12 and older.
+- Why: none of these endings runs an exit hook, and nothing tells a process that will end so from one that exits normally.
+  The only cure is to write each record, or each warning, at once: every record written at once makes a worker's log 3 times
+  the size with gzip or zstd, and 8 to 11 times, with about 1 ms of CPU a record, with xz or bz2; every warning, as 6.51
+  did, made an error-heavy xz log 11 to 12 times 6.40's.
+- Revisit when: someone loses errors this way, or needs the last records of Pool workers or hand-written fork children.
+- Approved: 2026-10-28, the user chose "Flush at worker exit (Recommended)", then, told about `terminate()`, "Keep the exit
+  flush (Recommended)", and "Add it to the entry (Recommended)" for the worker threads on 3.12 and older. A program's own
+  `os._exit` or `os.exec*`, and a child forked before the import: chief's decision 2026-12-03 (C418), not the user's words,
+  widening their pick of 2026-12-03, "First error at once (Recommended)".
 
 ### On Python 3.6, records waiting at a fork are not written first, and a child can hang
 - Kind: known limitation
@@ -216,53 +201,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a warning that waits: the user's pick of 2026-12-03, "First error at once (Recommended)", under which
   later warnings wait like INFO lines.
 
-### A program that ends in os._exit or os.exec* can lose its last warnings
-- Kind: known limitation
-- What the operator sees: from 6.52 a compressed log writes a WARNING or higher at once when none was
-  written at once in the last `flush_interval` seconds, and later ones wait for the timer or the exit. A
-  program that ends in `os._exit` or an `os.exec*` call runs no exit hook, so, as a killed run does, it keeps
-  its first warning or error and everything before it, but can lose what was not yet written when it ended
-  (while the flusher thread runs, at most its last `flush_interval` seconds of records; see the first entry
-  for the other cases): INFO lines and, from 6.52, the warnings and errors among them that did not go at
-  once. So can the child of a bare `os.fork()` that imports Tee_Logger only after the fork. Calling
-  `logging.shutdown()` before the end keeps them. A child forked after the import (on 3.6, one handed the
-  importer's pid back may not: see the 3.6 entry above) and a multiprocessing worker write each warning at
-  once, as does a logger with an infinite or NaN interval or whose flusher thread could not be started.
-  Measured on a program that logs 5 INFO and then 3 ERROR lines and calls `os._exit(0)`, and on a bare
-  fork's child that does the same, importing Tee_Logger after the fork (Python 3.6 and 3.11, xz and gzip,
-  3 runs each): 6.51 kept 3 of the 3 errors, 6.52 keeps 1; both keep the INFO lines, written with the
-  first error.
-- Why: neither ending runs an exit hook, and nothing a handler can look at tells a process that will end
-  so from one that exits normally, or a child forked before the import from a new process (no at-fork hook
-  ran in it). The only cure inside the handler is 6.51's rule in every process, a write per warning, which
-  made an error-heavy xz log 11 to 12 times 6.40's (the issue this change answers).
-- Revisit when: someone loses errors this way.
-- Approved: chief's decision 2026-12-03 (C418), widening the user's pick of 2026-12-03.
-
-### A forked child or a multiprocessing worker that logs many warnings keeps 6.51's log size
-- Kind: known limitation
-- What the operator sees: a child forked after Tee_Logger was imported (a pre-fork server's workers, a bare
-  `os.fork()`'s child) and a multiprocessing worker write each WARNING or higher at once, as a member of its
-  own, as 6.51 did in every process. A `with Pool(4)` run whose workers log 200 INFO and 50 ERROR lines
-  makes about 11.3 KB of xz a run (zstd 7.9 KB), where as many lines from a program's own process make
-  1.2 KB (measured on 6.53: 12 runs each with fork, spawn and forkserver, and the 48 runs of the first
-  entry's workload; Python 3.14, 3.11 and 3.6; zstd on 3.14). So does a program that imports Tee_Logger
-  and then daemonizes: it is a child forked after the import for its whole life, and writes a member per
-  warning though it exits normally. A daemon that logged 2 INFO and 50 ERROR lines made 50 gzip members
-  and 3,996 bytes, against 2 members and 363 bytes when it imported Tee_Logger after its forks (Python
-  3.11, 6.53 and 6.52 alike). Importing Tee_Logger after the fork gives it the smaller log.
-- Why: a bare fork's child and a Pool's workers end without exit hooks in normal runs: a bare fork's child
-  leaves with `os._exit`, and the end of a Pool's `with` block kills its workers (`terminate()`). No exit
-  hook runs there, so a warning that waits is lost: on a build that made them wait, those Pool runs kept 71
-  to 328 of 600 errors (as few as 1 of 50 in a run) and a `socketserver.ForkingMixIn` server 50 of 100, all
-  with exit code 0. A daemon is a child forked after the import too, and nothing a handler can look at
-  tells it from a bare fork's child that will leave with `os._exit`.
-- Revisit when: someone's Pool or pre-fork program has compressed logs too large from its children's
-  warnings.
-- Approved: chief's decision 2026-12-04 (C422), option (a), a known limitation (the errors are kept; only
-  the size stays at 6.51's). Noted 2026-12-03, the re-read of 6.52's texts, as a deferral; 2026-12-04, the
-  6.53 design check found no cure without that loss.
-
 ### A Ctrl-C that lands while records are written before a fork is ignored
 - Kind: known limitation
 - What the operator sees: on Python 3.7 and later, a program that forks while a compressed log holds records can ignore a Ctrl-C, or a signal
@@ -274,3 +212,39 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: Python drops whatever a fork hook raises, and the write before the fork is what keeps a daemon's first lines.
 - Revisit when: someone's forking program needs a second Ctrl-C, or is killed at its service manager's timeout.
 - Approved: chief's decision C1185, 2026-12-23, not the user's words. To undo, the user says: "tee-logger must raise it at the next log call".
+
+### A log folder that other users can write in, or replace, is not safe from them
+- Kind: known limitation
+- What the operator sees: nothing by itself. Such users can change and remove the logs, may come to read new ones, and can bring a cleanup to
+  archive or delete other files of the user that the program runs as. They cannot read in an archive what was closed to them (from 6.58; not
+  on Windows, and an ACL counts on Linux alone, one of NFSv4 nowhere). The way out: a log folder that is that user's own,
+  `chmod 700 MyApp_log`, in a folder that others cannot write in.
+- Why: the rules that would end most of it also stop the cleanup of log folders that several users share on purpose, of logs that are kept on
+  another disk, or of days with other files beside the logs.
+- Revisit when: somebody has to log where others can write.
+- Approved: chief's decision C1345, 2026-12-25, not the user's words. To undo, the user says: "tee-logger must be safe in a log folder that other users can write in".
+
+### An ACL can leave an archive more open, or more closed, than its logs
+- Kind: known limitation
+- What the operator sees: only Linux's POSIX ACLs count for who can read an archive. A log or folder that only an ACL of macOS or NFSv4
+  closes (with a Python on musl, as Alpine's, before 3.11.4: any ACL) counts as open, so others may read it in its day's archive: close it
+  by its mode too. And where an ACL does not let the same people read all that is closed in the day, and new files in the log folder, the
+  archive is its owner's alone, also for a group that could read the logs: `chmod` opens it (after a `chgrp` where it did not get the logs'
+  group). Where a `chmod` takes a file's NFSv4 ACL away (GPFS by default), an archive has none: who reads the logs only through one cannot
+  read it.
+- Why: Python cannot read the ACLs of macOS, and NFSv4's say more than an archive's mode can. Merging POSIX ACLs that differ would keep
+  more readers, and one mistake there opens a closed log.
+- Revisit when: somebody closes logs by such an ACL, or a group loses archives this way.
+- Approved: chief's decision C1346, 2026-12-25, not the user's words; the GPFS sentence: C1350, the same day, chief's too. To undo, the user
+  says: "an archive must follow every kind of ACL of its logs".
+
+### Users and groups that the system cannot tell apart count as one
+- Kind: known limitation
+- What the operator sees: in a rootless container, or a systemd unit with `PrivateUsers=yes`, the host's other users and groups all count as
+  one `nobody`. A log that only one of them may read can be read in its day's archive by another, one that new files of the log folder are open
+  to (its setgid group, or a name in its default ACL), as up to 6.57: `chmod 600` such a log.
+- Why: the program cannot ask which of them a file has, and a rule that closes the archive for all of them takes it from the readers of an
+  ordinary log folder that is setgid to a host group.
+- Revisit when: somebody has logs that only some of the host's users may read, inside such a container or unit.
+- Approved: chief's decision C1350, 2026-12-25, not the user's words. To undo, the user says: "close an archive whenever its logs' owners read
+  as nobody".
