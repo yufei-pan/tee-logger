@@ -614,12 +614,19 @@ def _open_append_nofollow(path):
              | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
     folder, name = os.path.split(path)
     if _HOLDS_FOLDERS and _LOG_DIR_RE.match(os.path.basename(folder)):
-        # (O_PATH, on Linux, also opens a folder that we may write in but not list)
-        within = os.open(folder, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # (O_PATH, on Linux, and O_SEARCH, from macOS 13, also open a folder that we may write in but not list)
+        within = os.open(folder, getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY)) | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fd = os.open(name, flags, 0o666, dir_fd=within)
+            try:
+                fd = os.open(name, flags, 0o666, dir_fd=within)
+            except FileNotFoundError:
+                # macOS (golang/go#81246, open in 2026-12): of programs that create one file at once in a folder held
+                # open, some are told that it is not there, before its name is looked up anywhere. It is there by then,
+                # so one more try opens it; a folder that is gone says so again.
+                fd = os.open(name, flags, 0o666, dir_fd=within)
         except OSError as e:
-            e.filename = path  # the message names the folder too
+            if e.filename:  # one that names no file keeps its own words, which even `filename = None` would replace
+                e.filename = path  # the message names the folder too
             raise
         finally:
             os.close(within)
