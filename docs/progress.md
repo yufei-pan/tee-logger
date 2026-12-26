@@ -19,6 +19,7 @@ State at 2026-12-25: v6.59 is the latest release.
 
 ### tee-logger 6.60 (after 6.59)
 - **The short forms of long line numbers go** (about 33 lines and an import). With a `fileDescriptorLength` of 8 or 9 a line past 10,000 already shows as base64, which nobody can read; the price is a character or two less of the file name there. State: not started. From: the build and review of 6.59, 2026-12-25, not asked.
+- **README, "Upgrading to 6.59":** a sentence that the cleanup's lines on stderr show at a terminal or with `suppressPrintout=False` alone. State: not started. From: the week-53 roll-up's notes, 2026-12-26, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited.
