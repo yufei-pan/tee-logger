@@ -248,3 +248,35 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody has logs that only some of the host's users may read, inside such a container or unit.
 - Approved: chief's decision C1350, 2026-12-25, not the user's words. To undo, the user says: "close an archive whenever its logs' owners read
   as nobody".
+
+### Two hosts that append to one log can write over each other's lines
+- Kind: known limitation
+- What the operator sees: two runs of one `programName` on two hosts, with one log folder on NFS (any two of a day for a compressed log, two
+  that start in the same second for a plain one), lose lines without a word, and a compressed log can be unreadable past that point. On
+  Windows a program and its workers on one host can too, much more rarely. From the manuals, not run. As in every version. (A worker on
+  another host has a file of its own from 6.59 on.)
+- The way out: the host's name in `programName`, or a log folder for each host.
+- Why: NFS has no append, and a lock around each write makes every log slower.
+- Revisit when: somebody loses lines this way.
+- Approved: chief's decision C1461, 2026-12-25, not the user's words. To undo, the user says: "the host's name in the file name of every
+  compressed log".
+
+### A clock that is wrong for days can still delete logs
+- Kind: known limitation
+- What the operator sees: a start while the clock is years ahead deletes nothing (6.59; up to 6.58 all of a program's logs), and a warning
+  says so. From the second day under such a clock the old days go as they are due. Logs that were written while the clock was years behind
+  (`2000-01-01`) go at the next start with the right time.
+- The way out: set the clock right the same day.
+- Why: a folder's age is its name, and nothing in it tells a wrong clock from an old log. The files' own times are wrong in the same way.
+- Revisit when: a machine without a clock battery loses logs.
+- Approved: chief's decision C1462, 2026-12-25, not the user's words. To undo, the user says: "the age by the files' own times as well".
+
+### A forked pool keeps the log that was open when it was forked
+- Kind: known limitation
+- What the operator sees: with `fork` (Linux's default up to Python 3.13), a pool that is made before a second logger of one `programName`
+  writes that one's lines into the first one's log, or nowhere if the first had `noLog`. As in every version.
+- The way out: make the pool after the logger, use another `programName`, or `spawn` or `forkserver`, where the newest logger has the log.
+- Why: a program that went into the background by a fork has its log the same way, and must keep it.
+- Revisit when: somebody finds one job's lines in another's log.
+- Approved: chief's decision C1463, 2026-12-25, not the user's words. To undo, the user says: "a forked worker opens the log of the logger it
+  is handed".

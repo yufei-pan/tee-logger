@@ -111,6 +111,16 @@ def test_pretty_format_table_ragged_rows_are_padded():
     assert out == "h1 | h2 | h3\n---+----+---\na  |    |   \nb  | c  |   \n"
 
 
+def test_pretty_format_table_lines_up_beside_a_colored_cell():
+    # the color takes no room on the screen: 6.58 left it out of the column's width, and counted it in the cell's
+    out = pretty_format_table([["name", "state"], ["a", "\033[92mok\033[0m"], ["\033[1mb\033[0m", "failed"]])
+    assert out == "name | state \n-----+-------\na    | \033[92mok\033[0m    \n\033[1mb\033[0m    | failed\n"
+
+
+def test_pretty_format_table_empty_header_and_rows():
+    assert pretty_format_table([["", ""], ["", ""], ["a", "b"]]) == "  |  \n--+--\n--+--\na | b\n"
+
+
 def test_print_with_color_error_is_red():
     buf = io.StringIO()
     with redirect_stdout(buf):

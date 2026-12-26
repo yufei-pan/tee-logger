@@ -23,11 +23,19 @@ def test_nolog_uses_null_handler(tmp_path):
     close_tee_logger(tl)
 
 
-@pytest.mark.parametrize("dev", ["/dev/null", "/dev/stdout", "/dev/stderr"])
+@pytest.mark.parametrize("dev", ["/dev/null", "/dev/stdout", "/dev/stderr", pytest.param(
+    Path("/dev/null"), marks=pytest.mark.skipif(os.name == "nt", reason="a Path has other separators there"))], ids=repr)
 def test_dev_paths_force_nolog(tmp_path, dev):
     tl = make_tee_logger(tmp_path, programName="devpath", systemLogFileDir=dev)
-    assert tl.noLog is True
+    assert tl.noLog is True and tl.logFileName == "/dev/null"
     close_tee_logger(tl)
+
+
+@pytest.mark.parametrize("name, expected", [("XZ", "xz"), ("gz", "gzip"), ("GZip", "gzip"), ("bzip2", "bz2"), ("LZMA", "xz")])
+def test_a_compression_is_named_in_any_case_and_as_its_tool_or_suffix(tmp_path, capsys, name, expected):
+    tl = make_tee_logger(tmp_path, programName="comp_name", in_place_compression=name)
+    close_tee_logger(tl)
+    assert tl.in_place_compression == expected and capsys.readouterr().err == ""
 
 
 def _block_imports(*blocked):
@@ -119,6 +127,36 @@ def test_unwritable_primary_falls_back_to_private_tempdir(tmp_path, monkeypatch,
     captured = capsys.readouterr()
     assert "Failed to create log file" in captured.err  # reported even though printout is suppressed
     assert "Failed to create log file" not in captured.out
+
+
+def test_a_program_without_any_folder_to_write_in_logs_to_stderr(tmp_path, monkeypatch, capsys):
+    # no temp folder either: up to 6.58 the search for one ended the program as its logger was made
+    def none():
+        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found in ['/tmp', '/var/tmp', '/usr/tmp', '/']")
+
+    primary, _ = _fallback_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", none)
+    tl = make_tee_logger(tmp_path, programName="nowhere", systemLogFileDir=primary, compressLogAfterMonths=1)
+    tl.info("a line")
+    logging.getLogger("nowhere").error("one by the stdlib")
+    close_tee_logger(tl)
+    err = capsys.readouterr().err
+    assert "No usable temporary directory" in err and "logging to stderr" in err
+    assert "] a line\n" in err and "] one by the stdlib\n" in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not remove a current folder")
+def test_a_program_whose_current_folder_was_removed_still_logs(tmp_path, monkeypatch, capsys):
+    # the default place is in the current folder: up to 6.58 a program without one ended as its logger was made
+    _, shared = _fallback_setup(tmp_path, monkeypatch)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    tl = make_tee_logger(tmp_path, programName="adrift", systemLogFileDir=".")
+    tl.info("a line")
+    close_tee_logger(tl)
+    assert "a line\n" in read_log_text(find_log_files(shared / _private_dir_name() / "adrift_log")[-1])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")

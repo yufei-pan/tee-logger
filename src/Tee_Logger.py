@@ -46,7 +46,7 @@ import time
 import traceback
 import weakref
 
-version = '6.58'
+version = '6.59'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -81,6 +81,29 @@ _LEVEL_COLORS = {
     'okblue': bcolors.OKBLUE,
     'okcyan': bcolors.OKCYAN,
 }
+
+# teeLogger's own methods log at these, so a record's level is looked up here first
+_LOG_LEVELS = {
+    'debug': logging.DEBUG,
+    'info': logging.INFO,
+    'warning': logging.WARNING,
+    'error': logging.ERROR,
+    'critical': logging.CRITICAL,
+}
+
+def _level_number(level):
+    """Return the number of ``level``: a number, or a name that ``logging`` knows, in any case. Anything else is INFO.
+
+    A number from 1 to 9 is taken as DEBUG, as teeLogger's logger writes nothing below that.
+
+    Examples:
+        >>> [logging.getLevelName(_level_number(level)) for level in ('ERROR', 'warn', logging.ERROR, 5, 'loud')]
+        ['ERROR', 'WARNING', 'ERROR', 'DEBUG', 'INFO']
+    """
+    number = level if isinstance(level, int) else logging.getLevelName(str(level).strip())
+    if not isinstance(number, int):  # logging's own names are in capitals; one that a program made is as it made it
+        number = logging.getLevelName(str(level).strip().upper())
+    return max(number, logging.DEBUG) if isinstance(number, int) and number > 0 else logging.INFO
 
 @functools.lru_cache(maxsize=128)
 def abbreviate_filename(filename,lineNumber, target_length=15):
@@ -182,8 +205,9 @@ def printWithColor(msg, level = 'info',disable_colors=..., file=None):
 
     Args:
         msg: Text to print.
-        level: Color key (``info``, ``debug``, ``warning``, ``error``,
-            ``critical``, ``ok``/``okgreen``, ``okblue``, ``okcyan``).
+        level: What the color is for, in any case (``info``, ``debug``, ``warning``, ``error``,
+            ``critical``, ``ok``/``okgreen``, ``okblue``, ``okcyan``), or any level of ``logging``,
+            as a name or a number.
         disable_colors: If True, omit ANSI escape sequences. The default
             (``...``) disables colors when ``file`` is not a terminal.
         file: Stream to write to. Defaults to the current ``sys.stdout``.
@@ -203,9 +227,14 @@ def printWithColor(msg, level = 'info',disable_colors=..., file=None):
     if disable_colors is ...:
         disable_colors = not _stream_is_tty(file)
     if disable_colors:
-        line = f'[{level.upper()}] {msg}\n'
+        name = logging.getLevelName(level) if isinstance(level, int) else str(level)
+        line = f'[{name.upper()}] {msg}\n'
     else:
-        line = f'{_LEVEL_COLORS.get(level, bcolors.info)}{msg}{bcolors.ENDC}\n'
+        color = _LEVEL_COLORS.get(str(level).lower())
+        if color is None:
+            number = _level_number(level)
+            color = bcolors.error if number >= logging.ERROR else bcolors.warning if number >= logging.WARNING else bcolors.info
+        line = f'{color}{msg}{bcolors.ENDC}\n'
     # The newline goes in with the text, so print() writes the whole line in one write()
     # (then its empty end) and another thread's output cannot land inside it. No lock: a
     # signal handler that logs runs on the main thread, possibly while it is in here.
@@ -295,21 +324,18 @@ def pretty_format_table(data, delimiter = '\t',header = None):
     num_cols = max([len(header)] + [len(row) for row in rows])
     header = header + [''] * (num_cols - len(header))
     rows = [row + [''] * (num_cols - len(row)) for row in rows]
-    # Calculate the maximum width of each column, ignoring ansi escape sequences
-    col_widths = [
-        max(len(_ANSI_ESCAPE_RE.sub('', row[c])) for row in [header] + rows)
-        for c in range(num_cols)
-    ]
-    # Build the row format string
+    def width_of(cell):  # on the screen, where an ansi escape sequence takes no room
+        return len(_ANSI_ESCAPE_RE.sub('', cell)) if '\x1b' in cell else len(cell)
+    col_widths = [max(width_of(row[c]) for row in [header] + rows) for c in range(num_cols)]
     row_format = ' | '.join('{{:<{}}}'.format(width) for width in col_widths)
     divider = '-+-'.join('-' * width for width in col_widths)
-    outTable = [row_format.format(*header), divider]
-    for row in rows:
-        # if the row is empty, print an divider
-        if not any(row):
-            outTable.append(divider)
-        else:
-            outTable.append(row_format.format(*row))
+    def padded(row):
+        line = row_format.format(*row)
+        if '\x1b' in line:  # format() has counted the characters of a color too
+            line = ' | '.join(cell + ' ' * (width - width_of(cell)) for cell, width in zip(row, col_widths))
+        return line
+    # an empty row is printed as a divider
+    outTable = [padded(header), divider] + [padded(row) if any(row) else divider for row in rows]
     return '\n'.join(outTable) + '\n'
 
 
@@ -383,9 +409,13 @@ def _log_dir_date_key(dirName):
     return match.group(1) if match else dirName
 
 def _next_midnight(now):
-    """Return the timestamp of the first local midnight after ``now``."""
+    """Return the timestamp of the first local midnight after ``now``, or of the day's first moment where a clock change skips midnight."""
     tomorrow = datetime.date.fromtimestamp(now) + datetime.timedelta(days=1)
-    return time.mktime(tomorrow.timetuple())
+    midnight = time.mktime(tomorrow.timetuple())
+    # for a midnight that is skipped or comes twice, some C libraries (musl, as in Alpine) answer with a moment of the day before
+    while midnight <= now or datetime.date.fromtimestamp(midnight) < tomorrow:
+        midnight += 3600
+    return midnight
 
 def _recently_written(path, now):
     """Return True if any file under ``path`` was modified within the last day."""
@@ -718,8 +748,8 @@ def _open_append_nofollow(path):
         os.close(fd)
         raise
 
-def _private_fallback_dir(disable_colors=...):
-    """Return a directory under the system temp dir that only this user can write, or None.
+def _private_fallback_dir():
+    """Return a directory under the system temp dir that only this user can write, made if need be; raises where there is none.
 
     The shared temp dir is writable by everyone, so logging there directly would let
     other users plant symlinks or files at our predictable log paths.
@@ -730,24 +760,15 @@ def _private_fallback_dir(disable_colors=...):
         import getpass
         user = getpass.getuser()
     path = os.path.join(tempfile.gettempdir(), 'teeLogger-' + user)
-    try:
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            pass
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            problem = 'is not a directory'
-        elif hasattr(os, 'getuid') and st.st_uid != os.getuid():
-            problem = 'is owned by another user'
-        else:
-            if os.name != 'nt' and stat.S_IMODE(st.st_mode) & 0o077:
-                os.chmod(path, 0o700)
-            return path
-    except OSError as e:
-        problem = f'cannot be used ({e})'
-    _report(f'Refusing to log to {path}: it {problem}', 'error', disable_colors)
-    return None
+    _make_log_dirs(path, 0o700)  # (with its parent, as a temp dir can be removed while the program runs)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f'Refusing to log to {path}: it is not a directory')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise OSError(f'Refusing to log to {path}: it is owned by another user')
+    if os.name != 'nt' and stat.S_IMODE(st.st_mode) & 0o077:
+        os.chmod(path, 0o700)
+    return path
 
 def _log_encoding(encoding):
     """Return the encoding a log file is written in, and its byte order mark (``b''`` for most).
@@ -828,7 +849,7 @@ _COMPRESSION_BACKENDS = {
     'gzip': ('gzip', '.gz', 1, 'compresslevel'),
     'bz2': ('bz2', '.bz2', 1, 'compresslevel'),
 }
-_COMPRESSION_ALIASES = {'zst': 'zstd', 'lzma': 'xz'}
+_COMPRESSION_ALIASES = {'zst': 'zstd', 'lzma': 'xz', 'gz': 'gzip', 'bzip2': 'bz2'}
 
 def _compression_available(name):
     """Return True if the module backing compression ``name`` can be imported."""
@@ -849,14 +870,15 @@ def _resolve_compression(requested, disable_colors=...):
         True
         >>> _resolve_compression('gzip')
         'gzip'
-        >>> _resolve_compression('lzma')
-        'xz'
+        >>> _resolve_compression('XZ'), _resolve_compression('lzma')
+        ('xz', 'xz')
     """
     if not requested:
         return None
     start = 0
     if requested is not True and requested is not ...:
-        name = _COMPRESSION_ALIASES.get(requested, requested)
+        name = str(requested).lower()
+        name = _COMPRESSION_ALIASES.get(name, name)
         if name in _COMPRESSION_CHAIN:
             start = _COMPRESSION_CHAIN.index(name)
         else:
@@ -1164,16 +1186,11 @@ if hasattr(sys.modules.get('multiprocessing.util'), 'register_after_fork'):
     sys.modules['multiprocessing.util'].register_after_fork(
         _flush_compressed_logs, lambda flush: _flush_at_worker_exit())
 
+# This host, to tell a pickle that comes from another one (Windows has no uname)
+_HOST = os.uname().nodename if hasattr(os, 'uname') else os.environ.get('COMPUTERNAME', '')
+
 # systemLogFileDir values that mean "write no log file"
 _NULL_DIRS = ('/dev/null', '/dev/stdout', '/dev/stderr')
-
-_LOG_LEVELS = {
-    'debug': logging.DEBUG,
-    'info': logging.INFO,
-    'warning': logging.WARNING,
-    'error': logging.ERROR,
-    'critical': logging.CRITICAL,
-}
 
 def _with_exception_summary(msg):
     """Append ``ExcType: message`` of the exception being handled, if any, to ``msg``."""
@@ -1199,7 +1216,13 @@ class teeLogger:
     ``critical``, ``exception``, ``log``) never print to stdout. Console
     mirroring is limited to ``tee*`` methods and ``printTable``, and only when
     ``suppressPrintout`` is false. The logger's own messages (the "Log file:"
-    banner, fallbacks, cleanup failures) go to stderr.
+    banner, what a cleanup does, fallbacks and failures) go to stderr.
+
+    A teeLogger can be handed to a worker process, whatever starts it, and be
+    pickled or copied (from Python 3.7): what is logged goes to the log file of
+    the one it was made from, or to that of a teeLogger of the same name that the
+    process made itself, or that it was handed and is newer. A pickle that is
+    loaded on a later day begins that day's file.
 
     In-place compressed logs are written to disk at most ``flush_interval``
     seconds after a record is logged, and at once for a WARNING or higher when
@@ -1213,16 +1236,18 @@ class teeLogger:
     Args:
         systemLogFileDir: Root directory for log folders. If it is not
             writable, falls back to a private ``teeLogger-<uid>`` directory
-            (mode 0700) under the system temp dir. Neither a log file nor its
-            day's folder is opened through a symlink (except on Windows).
+            (mode 0700) under the system temp dir, and to stderr where there can
+            be none. Neither a log file nor its day's folder is opened through a
+            symlink (except on Windows).
         programName: Stdlib logger name and log file prefix. Defaults to the
             caller's file name without its extension.
         compressLogAfterMonths: Compress day-folders older than this many months
-            (``0`` disables). Default ``2``.
+            (``0`` or less disables). Default ``2``.
         deleteLogAfterYears: Delete day-folders older than this many years
-            (``0`` disables). Default ``2``.
-        suppressPrintout: Suppress console output. Defaults to ``True`` when
-            stdout is not a TTY.
+            (``0`` or less disables). Default ``2``. Nothing is deleted while no
+            day but today is that young, or of the last 400 days: the clock may be wrong.
+        suppressPrintout: Suppress console output, the banner and the cleanup's
+            lines too. Defaults to ``True`` when stdout is not a TTY.
         fileDescriptorLength: Width of the ``filename:line`` field in log lines.
         noLog: If True, disable file logging entirely.
         callerStackDepth: ``-1`` (default) auto-resolves the direct caller
@@ -1236,7 +1261,7 @@ class teeLogger:
             start, and the log is written in utf-8. ``tl.encoding`` is the encoding the log
             is written in.
         in_place_compression: Write compressed logs directly (``zstd``/``zst``,
-            ``xz``/``lzma``, ``gzip``, ``bz2``), or ``True`` for the first of
+            ``xz``/``lzma``, ``gzip``/``gz``, ``bz2``/``bzip2``), or ``True`` for the first of
             those available in this Python build. A backend whose module is
             missing falls through to the next one in that order (``zstd`` needs
             Python 3.14+).
@@ -1310,6 +1335,12 @@ class teeLogger:
             except Exception:
                 self.handleError(record)
 
+    # (here, not in __init__: a pickle that an older version made has none of them)
+    _fallback = False  # whether the log is in the private fallback folder
+    _log_dir_mode = 0o777  # all that the umask leaves
+    _host = None  # where this logger was made, or last loaded
+    _host_mark = ''  # in the name of the log file, where that is not the host it was made on
+
     def __init__(self, systemLogFileDir='.', programName=None, compressLogAfterMonths=2,
                  deleteLogAfterYears=2, suppressPrintout=..., fileDescriptorLength=15,
                  noLog=False,callerStackDepth=-1,disable_colors=..., encoding = None,
@@ -1326,7 +1357,7 @@ class teeLogger:
             programName = os.path.splitext(callerFile)[0] or callerFile
         self.name = programName
         self.currentDateTime = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        self.noLog = noLog
+        self.noLog = noLog or str(systemLogFileDir) in _NULL_DIRS  # (a Path too)
         self.compressLogAfterMonths = compressLogAfterMonths
         self.deleteLogAfterYears = deleteLogAfterYears
         self.suppressPrintout = suppressPrintout
@@ -1341,7 +1372,7 @@ class teeLogger:
         self.encoding = encoding  # the encoding the log is written in: 'locale' is the locale's name
         self.in_place_compression = _resolve_compression(in_place_compression, disable_colors=self.disable_colors)
         # only a compressed log file uses it, so it is not checked elsewhere
-        if self.in_place_compression and not self.noLog and systemLogFileDir not in _NULL_DIRS:
+        if self.in_place_compression and not self.noLog:
             flush_interval = float(flush_interval)
         self.flush_interval = flush_interval
         if collapse_single_day_logs is ...:
@@ -1351,20 +1382,13 @@ class teeLogger:
         self._binary_mode = binary_mode
         self._compression_level = None if compression_level is ... else compression_level
         self._suffix = _COMPRESSION_BACKENDS[self.in_place_compression][1] if self.in_place_compression else ''
-        # no rollover until a log file is open
+        # no path and no rollover until a log file is open
+        self.systemLogFileDir = self.logsDir = self.logFileDir = self.logFileName = '/dev/null'
         self._next_rollover = float('inf')
+        self._host = _HOST
         self.logger = logging.getLogger(self.name)
-        self.logger.setLevel(logging.DEBUG)
-        self.logger.propagate = False
-        self._clear_handlers()
-        if systemLogFileDir in _NULL_DIRS:
-            self.noLog = True
         if self.noLog:
-            self.systemLogFileDir = '/dev/null'
-            self.logsDir = '/dev/null'
-            self.logFileDir = '/dev/null'
-            self.logFileName = '/dev/null'
-            self._add_handler(logging.NullHandler())
+            self._open_log()
             return
         if self.in_place_compression and self._compression_level is not None:
             if isinstance(self._compression_level, str):
@@ -1377,7 +1401,6 @@ class teeLogger:
             except ValueError as e:
                 self._compression_level = None
                 self._diagnose(f'{e}, using {_COMPRESSION_BACKENDS[self.in_place_compression][2]} (the default) instead', 'warning')
-        self._log_dir_mode = 0o777  # all that the umask leaves
         if log_dir_mode is not None:
             try:  # a string ('0700' from a config file or the environment) is octal, as chmod reads it
                 mode = int(log_dir_mode, 8) if isinstance(log_dir_mode, str) else int(log_dir_mode)
@@ -1388,60 +1411,123 @@ class teeLogger:
                 self._diagnose(f'log_dir_mode {log_dir_mode!r} is not between 0o700 and 0o777, using 0o700 instead', 'warning')
                 mode = 0o700  # not the default: it could leave open the logs this was to close
             self._log_dir_mode = mode
-        if not self._try_file_logging(os.path.abspath(systemLogFileDir)):
-            self._diagnose('Failed to create log file! Trying a private directory under the system temp dir')
-            fallbackDir = _private_fallback_dir(self.disable_colors)
-            if not fallbackDir or not self._try_file_logging(fallbackDir):
-                self._diagnose('Failed to create a fallback log file, logging to stderr')
-                handler = logging.StreamHandler()
-                # the line end comes with the text: up to Python 3.7.1 emit() writes its terminator by itself,
-                # and another thread's line could land in between
-                handler.terminator = ''
-                handler.format = lambda record: logging.Handler.format(handler, record) + '\n'
-                handler.setFormatter(logging.Formatter(
-                    '%(asctime)s [%(levelname)s] [%(callerFileLocation)s] %(message)s',
-                ))
-                handler.addFilter(self._switch_day)  # no day to switch here; it fills the caller field
-                self._add_handler(handler)
+        self.systemLogFileDir = systemLogFileDir
+        if self._open_log():
+            self._show_log()
         self.info(f'>>>>>>>>>>>>>>>>>>>Starting {programName} at {self.currentDateTime}<<<<<<<<<<<<<<<<<')
         tasks = self._scan_for_cleanup()
         if tasks:
             self._start_background_cleanup(tasks)
 
+    def __setstate__(self, state):
+        """Load a pickled or copied teeLogger: its records go to the log of the one it was made from.
+
+        multiprocessing hands such a pickle to a worker that it starts with ``spawn`` or ``forkserver``. Nothing logs under this
+        name in that new process yet, so the log file is opened here; a forked worker has it open already. One that lives on, as
+        a Pool's, can be handed one logger after another: of those of one name the newest has the log, as in one process. A log
+        that this process opened by making a teeLogger stays.
+        """
+        for part in state if isinstance(state, tuple) else (state,):  # (a pair, where a subclass has __slots__)
+            for name, value in part.items():
+                setattr(self, name, value)
+        begun = self.currentDateTime, self.logFileName
+        for handler in self._own_handlers():
+            # (which of two of one second is older is not known: one without a log does not take the other's)
+            if handler._teeLoggerOwned in (True, begun) or (handler._teeLoggerOwned[0], self.noLog) > (begun[0], False):
+                return  # a copy in one process, a forked worker, the same logger once more, or an older one (from a checkpoint, say)
+        previous, folder, now = self.logFileName, self.logFileDir, datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        if now[:10] != self.currentDateTime[:10]:  # its day is over
+            self.currentDateTime = now
+        if self._host is None and re.fullmatch(r'teeLogger-\d+', os.path.basename(self.systemLogFileDir)):
+            self._fallback = True  # (6.58 and older kept no note of it; on Windows, with a name behind the dash, it is a folder like any other)
+        if self._host != _HOST:  # a file of its own: NFS cannot append, so two hosts that write one file write over each other's lines
+            self._host, self._host_mark = _HOST, '_' + _HOST
+        opened = self._open_log(rest=True)
+        for handler in self._own_handlers():
+            handler._teeLoggerOwned = begun
+        if opened and self.logFileName != previous:
+            if self.logFileDir != folder:
+                self._show_log()
+            self.log_with_caller_info('info', f'Continued from {previous}', callerStackDepth=2)
+
     def _diagnose(self, msg, level='error'):
         _report(msg, level, self.disable_colors)
 
     def _add_handler(self, handler):
+        """Attach ``handler``, in the place of the one that a teeLogger attached to this logger name before, and close that one."""
         handler._teeLoggerOwned = True
-        self.logger.addHandler(handler)
-
-    def _clear_handlers(self):
-        """Detach and close the handlers a teeLogger attached to this logger name."""
-        for handler in [h for h in self.logger.handlers if getattr(h, '_teeLoggerOwned', False)]:
-            self.logger.removeHandler(handler)
+        # Under the lock that logging's own addHandler() takes: of two threads that open a log at once, the second finds the
+        # first one's. And in its place in the list: another thread's record goes to one of the two, never to none or to both.
+        with getattr(logging, '_lock', contextlib.suppress()):
+            own, handlers = self._own_handlers(), self.logger.handlers
+            if own:
+                handlers[handlers.index(own[0])] = handler
+            else:
+                self.logger.addHandler(handler)
+        for old in own:
             try:
-                handler.close()
+                old.close()
             except Exception as e:
-                self._diagnose(f'Failed to close {getattr(handler, "baseFilename", handler)} ({e})')
+                self._diagnose(f'Failed to close {getattr(old, "baseFilename", old)} ({e})')
 
-    def _set_log_paths(self, systemLogFileDir):
+    def _own_handlers(self):
+        """The handlers a teeLogger attached to this logger name: ours, or a later one's."""
+        return [h for h in self.logger.handlers if getattr(h, '_teeLoggerOwned', False)]
+
+    def _open_log(self, rest=False):
+        """Give the logger of this name its handler, in place of one that a teeLogger gave it before.
+
+        The log file's, under ``systemLogFileDir`` or else in the private fallback folder, or else stderr's; with ``noLog``
+        one that writes nothing. Returns True if a log file is open.
+        """
+        self.logger.setLevel(logging.DEBUG)
+        self.logger.propagate = False
+        if self.noLog:
+            self._add_handler(logging.NullHandler())
+            return False
+        if not self._fallback:
+            if self._try_file_logging(rest):
+                return True
+            self._diagnose('Failed to create log file! Trying a private directory under the system temp dir')
+            self._fallback = True
+        if self._try_file_logging(rest):
+            return True
+        self._diagnose('Failed to create a fallback log file, logging to stderr')
+        handler = logging.StreamHandler()
+        # the line end comes with the text: up to Python 3.7.1 emit() writes its terminator by itself,
+        # and another thread's line could land in between
+        handler.terminator = ''
+        handler.format = lambda record: logging.Handler.format(handler, record) + '\n'
+        handler.setFormatter(logging.Formatter(
+            '%(asctime)s [%(levelname)s] [%(callerFileLocation)s] %(message)s',
+        ))
+        handler.addFilter(self._switch_day)  # no day to switch here; it fills the caller field
+        self._add_handler(handler)
+        return False
+
+    def _make_day_folder(self):
+        """Point the paths at the log file of ``currentDateTime``, and make its folder."""
+        # the fallback folder goes through its checks each time: it is closed to others for as long as the program runs
+        self.systemLogFileDir = _private_fallback_dir() if self._fallback else os.path.abspath(self.systemLogFileDir)
         day = self.currentDateTime.partition("_")[0]
-        self.systemLogFileDir = systemLogFileDir
         self.logsDir = os.path.join(self.systemLogFileDir, self.name + '_log')
         self.logFileDir = os.path.join(self.logsDir, day)
         stamp = day if self.collapse_single_day_logs else self.currentDateTime
-        self.logFileName = os.path.join(self.logFileDir, self.name + '_' + stamp + '.log' + self._suffix)
+        self.logFileName = os.path.join(self.logFileDir, self.name + '_' + stamp + self._host_mark + '.log' + self._suffix)
+        _make_log_dirs(self.logFileDir, self._log_dir_mode)
 
-    def _try_file_logging(self, systemLogFileDir):
-        """Point the logger at a log file under ``systemLogFileDir``; return False on failure."""
-        self._set_log_paths(systemLogFileDir)
+    def _try_file_logging(self, rest=False):
+        """Attach a handler for the log file, under ``systemLogFileDir`` or in the fallback folder; return False on failure."""
         try:
-            _make_log_dirs(self.logFileDir, self._log_dir_mode)
+            self._make_day_folder()
             if self.in_place_compression:
                 handler = _CompressedFileHandler(self.logFileName, self.in_place_compression,
                                                  self._compression_level, self.flush_interval, self.encoding)
             else:
                 handler = self.BinFileHandler(self.logFileName, 'ab' if self._binary_mode else 'a', self.encoding)
+            if rest:  # a program can load many that it never logs to, in what its workers hand back: the first record opens the file again
+                stream, handler.stream = handler.stream, None
+                stream.close()
         except Exception as e:
             self._diagnose(e)
             return False
@@ -1452,11 +1538,14 @@ class teeLogger:
         # (``programName`` or a child of it); filters run before handle() takes the lock
         handler.addFilter(self._switch_day)
         self._add_handler(handler)
+        self._next_rollover = _next_midnight(time.time())
+        return True
+
+    def _show_log(self):
+        """Say where the log file is: with the ``latest`` link, and on stderr."""
         self._link_latest_log()
         if not self.suppressPrintout:
             self._diagnose('Log file: ' + self.logFileName, 'info')
-        self._next_rollover = _next_midnight(time.time())
-        return True
 
     def _link_latest_log(self):
         """Point ``{programName}_latest.log[.suffix]`` at the active log; failures only warn."""
@@ -1482,11 +1571,18 @@ class teeLogger:
     def _switch_day(self, record):
         """The log file handler's filter: switch to the new day's file once midnight passed,
         and give a record from the stdlib logger the caller field the log line shows."""
-        # Not while the interpreter is finalizing (a __del__'s record): the switch's date.timetuple() imports time,
-        # which fails by then ("import of time halted"), and the cleanup thread it starts is refused (3.12+) or
-        # waited for forever (3.8 to 3.11). Every record then goes to the file in use, past midnight too; the
-        # next start begins the new day's. An atexit callback runs before that point, so its record switches.
-        if time.time() >= self._next_rollover and not sys.is_finalizing():
+        if sys.is_finalizing():  # a record of a __del__, as Python ends
+            # No other thread runs any more: Python has cut the daemon threads wherever they were. Where one had the handler's
+            # lock in its hand (it was logging, or writing a compressed log's batch), this record would wait for it for ever.
+            # One that is free is taken and not given back: that can hand it to a thread that waits for it, a cut one too (3.14).
+            # And no switch: its date.timetuple() imports time, which fails by then ("import of time halted"), and the cleanup
+            # thread it starts is refused (3.12+) or waited for forever (3.8 to 3.11). Every record then goes to the file in
+            # use, past midnight too; the next start begins the new day's. An atexit callback runs before that point, so its
+            # record switches.
+            for handler in self._own_handlers():
+                if not handler.lock.acquire(False):
+                    handler.lock = threading.RLock()
+        elif time.time() >= self._next_rollover:
             self._rollover()
         if not hasattr(record, 'callerFileLocation'):  # 6.47 dropped such a record with a logging error
             record.callerFileLocation = abbreviate_filename(record.filename, record.lineno,
@@ -1501,9 +1597,7 @@ class teeLogger:
         switch itself, and any other thread's record waits for the switch. 6.46 took a lock
         of its own first, and two threads could each wait for the other's lock.
         """
-        # the logger's log file handler: ours, or that of a later teeLogger of the same name
-        handler = next((h for h in self.logger.handlers
-                        if isinstance(h, _LogFileHandler) and getattr(h, '_teeLoggerOwned', False)), None)
+        handler = next((h for h in self._own_handlers() if isinstance(h, _LogFileHandler)), None)
         if handler is None:
             self._next_rollover = _next_midnight(time.time())
             return
@@ -1511,22 +1605,25 @@ class teeLogger:
             now = time.time()
             if now < self._next_rollover:
                 return  # another thread, or a signal handler that interrupted this one, came first
-            self._next_rollover = _next_midnight(now)
-            previous = (self.currentDateTime, self.logFileDir, self.logFileName)
-            self.currentDateTime = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d_%H-%M-%S")
-            self._set_log_paths(self.systemLogFileDir)
+            previous = {name: getattr(self, name) for name in
+                        ('currentDateTime', 'systemLogFileDir', 'logsDir', 'logFileDir', 'logFileName')}
             try:
-                _make_log_dirs(self.logFileDir, self._log_dir_mode)
+                self._next_rollover = _next_midnight(now)
+                self.currentDateTime = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d_%H-%M-%S")
+                self._make_day_folder()
                 handler.switch_to(self.logFileName, self._diagnose)
-            except Exception as e:
-                self.currentDateTime, self.logFileDir, self.logFileName = previous
+            except BaseException as e:
+                self.__dict__.update(previous)
+                if not isinstance(e, Exception):  # a Ctrl-C, or a signal handler's exit: the next record switches
+                    self._next_rollover = now
+                    raise
                 self._next_rollover = now + 3600
                 self._diagnose(f'Failed to roll over to a new day log ({e}), still writing {self.logFileName}')
                 return
         self._link_latest_log()
         # this module is its caller, as for any record of ours: the field comes with the record, not from
         # the log file handler's filter, which a handler attached to the logger before ours runs ahead of
-        self.log_with_caller_info('info', f'Continued from {previous[2]}', callerStackDepth=2)
+        self.log_with_caller_info('info', f"Continued from {previous['logFileName']}", callerStackDepth=2)
         self._start_background_cleanup()
 
     def _plan_cleanup(self):
@@ -1537,11 +1634,9 @@ class teeLogger:
         """
         if self.noLog or not os.path.isdir(self.logsDir):
             return []
-        now = time.time()
-        deleteAfter = self.deleteLogAfterYears * 365 * 24 * 3600
-        compressAfter = self.compressLogAfterMonths * 30 * 24 * 3600
-        tasks = []
-        for dirName in sorted(os.listdir(self.logsDir)):
+        now, year = time.time(), 365 * 24 * 3600
+        names, entries = sorted(os.listdir(self.logsDir)), []
+        for dirName in names:
             match = _LOG_DIR_RE.match(dirName)
             if not match:
                 continue
@@ -1560,29 +1655,50 @@ class teeLogger:
             except OSError as e:
                 self._diagnose(f'Failed to get the age of {dirName} ({e}), skipping')
                 continue
-            if not os.access(currentPath, os.W_OK):
-                self.info(f'Skipping {currentPath} as it is not writable', callerStackDepth=3)
-                continue
+            entries.append((dirName, currentPath, kind, age))
+        deleteAfter = self.deleteLogAfterYears * year if self.deleteLogAfterYears > 0 else math.inf
+        compressAfter = self.compressLogAfterMonths * 30 * 24 * 3600 if self.compressLogAfterMonths > 0 else math.inf
+        # To a clock that is years ahead every day but today's is old: those would be a program's whole log history.
+        # (400 days at least: a shorter limit is to delete the logs of a program that runs once a month, or once a year, too.)
+        today = datetime.date.fromtimestamp(now).isoformat()
+        if (any(age > deleteAfter for *_, age in entries)
+                and not any(age <= max(deleteAfter, 400 * 24 * 3600) for dirName, *_, age in entries if _log_dir_date_key(dirName) != today)):
+            self._tell(f"Not deleting old log dirs, as none but today's is of the last {max(self.deleteLogAfterYears, 1)} years: is the clock right?",
+                       'warning')
+            deleteAfter = math.inf
+        tasks = []
+        for dirName, currentPath, kind, age in entries:
+            message = None
             if kind.startswith('.deleting-') or kind.startswith('.compressing-') and os.path.islink(currentPath):  # a link is no run's claim
-                tasks.append((currentPath, functools.partial(_remove_path, currentPath)))
-                continue
-            if self.deleteLogAfterYears and age > deleteAfter:
+                action = functools.partial(_remove_path, currentPath)
+            elif age > deleteAfter:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
-            elif self.compressLogAfterMonths and kind != '.tar.xz' and age > compressAfter:
-                if os.path.exists(currentPath + '.tar.xz'):  # unpacked, perhaps one log only: it must not replace the archive
+            elif kind != '.tar.xz' and age > compressAfter:
+                if dirName + '.tar.xz' in names:  # unpacked, perhaps one log only: it must not replace the archive
                     self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
                     continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
                 action = functools.partial(compress_folder, currentPath, disable_colors=self.disable_colors, mode=self._log_dir_mode)
             else:
                 continue
-            if kind != '.tar.xz' and _recently_written(currentPath, now):
-                self.info(f'Skipping {currentPath} as a file in it was modified within the last day', callerStackDepth=3)
+            if not os.access(currentPath, os.W_OK):
+                if os.path.lexists(currentPath):  # else another program's cleanup has just taken it away
+                    self.info(f'Skipping {currentPath} as it is not writable', callerStackDepth=3)
                 continue
-            self.teelog(message, 'info', callerStackDepth=3)
+            if message:
+                if kind != '.tar.xz' and _recently_written(currentPath, now):
+                    self.info(f'Skipping {currentPath} as a file in it was modified within the last day', callerStackDepth=3)
+                    continue
+                self._tell(message)
             tasks.append((currentPath, action))
         return tasks
+
+    def _tell(self, message, level='info'):
+        """Say what the cleanup does: in the log, and on stderr unless the printout is suppressed."""
+        self.log_with_caller_info(level, message, callerStackDepth=2)
+        if not self.suppressPrintout:
+            self._diagnose(message, level)
 
     def _run_cleanup_tasks(self, tasks):
         for path, action in tasks:
@@ -1629,7 +1745,8 @@ class teeLogger:
     def log_with_caller_info(self, level, msg, callerStackDepth=..., exc_info=False):
         """Write ``msg`` at ``level`` with abbreviated caller file/line metadata.
 
-        ``exc_info=True`` appends the traceback of the exception being handled.
+        ``level`` is a name that ``logging`` knows, in any case (``'error'``, ``'WARN'``), or a number (``logging.ERROR``);
+        anything else is INFO. ``exc_info=True`` appends the traceback of the exception being handled.
         """
         if self.noLog:
             return
@@ -1637,7 +1754,7 @@ class teeLogger:
             callerStackDepth = self.callerStackDepth
         filename, lineno = getCallerInfo(i=callerStackDepth)
         extra = {'callerFileLocation': abbreviate_filename(filename, lineno, target_length=self.fileDescriptorLength)}
-        self.logger.log(_LOG_LEVELS.get(level, logging.INFO), msg, extra=extra, exc_info=exc_info)
+        self.logger.log(_LOG_LEVELS.get(level) or _level_number(level), msg, extra=extra, exc_info=exc_info)
 
     def teeok(self, msg, callerStackDepth=...):
         """Print ``msg`` in green and log it at info level."""
@@ -1712,14 +1829,14 @@ class teeLogger:
         self.log_with_caller_info('error', msg, callerStackDepth=callerStackDepth, exc_info=True)
 
     def teelog(self, msg, level, callerStackDepth=...):
-        """Print ``msg`` with ``level`` styling and log at ``level``."""
+        """Print ``msg`` with ``level`` styling and log at ``level`` (see ``log_with_caller_info``)."""
         self.log_with_caller_info(level, msg, callerStackDepth=callerStackDepth)
         if not self.suppressPrintout:
             printWithColor(msg, level,disable_colors=self.disable_colors)
 
 
     def log(self, msg, level, callerStackDepth=...):
-        """Log ``msg`` at the given ``level`` without printing to stdout."""
+        """Log ``msg`` at the given ``level`` (see ``log_with_caller_info``) without printing to stdout."""
         self.log_with_caller_info(level, msg, callerStackDepth=callerStackDepth)
 
 if __name__ == '__main__':
