@@ -59,6 +59,8 @@ Known limitations (details in [docs/limitations.md](docs/limitations.md)):
 - A program that ends in `os._exit` or an `os.exec*` call without `logging.shutdown()` first can lose, as a killed one does, what was not yet written, warnings that did not go at once included (6.51 wrote each one at once); so can the child of a bare `os.fork()` that imports Tee_Logger only after the fork.
 - On Python 3.6, records waiting at a fork are not written first: a daemon whose parent leaves with `os._exit` loses its startup lines. And, as with any 3.6 logging handler, a child forked while another thread is writing the log can hang at its first record. A forked child handed the importer's pid back after the pids wrap can be taken for the importer (see the 3.6 entry in [docs/limitations.md](docs/limitations.md)).
 - On Python 3.7 and later, a Ctrl-C, or a signal handler's `sys.exit()`, that lands while a compressed log's waiting records are written before a fork is ignored: send it again ([known](docs/limitations.md#a-ctrl-c-that-lands-while-records-are-written-before-a-fork-is-ignored)).
+- Two hosts that append to one log on NFS can write over each other's lines: give each host a `programName` or a log folder of its own ([known](docs/limitations.md#two-hosts-that-append-to-one-log-can-write-over-each-others-lines)).
+- With `fork`, a pool that is made before a second logger of one `programName` writes that one's lines into the first one's log: make the pool after the logger ([known](docs/limitations.md#a-forked-pool-keeps-the-log-that-was-open-when-it-was-forked)).
 
 Disable file logging:
 
@@ -70,17 +72,17 @@ tl = teeLogger(noLog=True)
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `systemLogFileDir` | `'.'` | Root directory for log folders; on failure falls back to a private `teeLogger-<uid>/` (mode 0700) under the system temp dir |
+| `systemLogFileDir` | `'.'` | Root directory for log folders; on failure falls back to a private `teeLogger-<uid>/` (mode 0700) under the system temp dir, and where that cannot be made either, to stderr |
 | `programName` | caller file name without extension | Log file prefix and stdlib logger name (see below) |
-| `suppressPrintout` | `not stdout.isatty()` | Hide console output from `tee*` / `printTable` and the `Log file:` banner; file-only methods never print |
+| `suppressPrintout` | `not stdout.isatty()` | Hide console output from `tee*` / `printTable`, the `Log file:` banner and the cleanup's lines; file-only methods never print |
 | `disable_colors` | auto | Plain `[LEVEL] msg` output instead of ANSI colors; by default only when the stream is not a terminal |
 | `callerStackDepth` | `-1` | Auto-resolve direct caller; use `0+` for manual stack offset |
-| `in_place_compression` | `None` | `zstd`/`zst`, `xz`/`lzma`, `gzip`, `bz2`, or `True` (first available, in that order) |
+| `in_place_compression` | `None` | `zstd`/`zst`, `xz`/`lzma`, `gzip`/`gz`, `bz2`/`bzip2`, in any case, or `True` (first available, in that order) |
 | `compression_level` | gzip, bz2, xz `1`; zstd `3` | gzip/bz2 `compresslevel`, xz `preset`, zstd `level` (xz presets 7–9 need hundreds of MB of RAM); a numeric string such as `'5'` is taken as the number; a level the backend refuses is reported at the start, and the default is used |
 | `flush_interval` | `30` | Max seconds before compressed records reach disk; a WARNING+ is written at once when none was written at once in the last `flush_interval` seconds, and each one in the cases listed above (a child forked after the import, a multiprocessing worker, an infinite or NaN interval, a flusher thread that could not be started); `0` = every record, `float('inf')` or NaN = only on each WARNING+, per 1 MiB of records, and at close |
 | `binary_mode` | `True` | Uncompressed logs: `\n` line ends, and a character the encoding lacks is escaped; `False` writes as a text file does (the platform's line ends; a record the encoding cannot hold is dropped with a logging error). Compressed logs are always binary |
-| `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` = off) |
-| `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` = off) |
+| `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` or less = off) |
+| `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` or less = off) |
 | `noLog` | `False` | Disable file logging |
 | `fileDescriptorLength` | `15` | Width of `file:line` in log records |
 | `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and the log is written in utf-8 |
@@ -92,6 +94,14 @@ Per-call override: `tl.info('msg', callerStackDepth=3)`.
 ### Shared logger name
 
 `programName` is passed to `logging.getLogger(programName)`. A second `teeLogger` with the same name reuses that logger and **replaces** the previous file handler so only one active log file is attached. That is intentional (one live log per name). Use distinct `programName` values if two components need independent log files at the same time.
+
+### Worker processes
+
+A logger can be handed to a worker process, as an argument or inside another object: its lines go to the parent's log file, with every start method of `multiprocessing` (from Python 3.7; 3.6 cannot pickle a logger, and says so). A worker on another host (a framework for clusters can hand it a logger too) writes a file of its own beside that one, with the host's name in it. A worker that cannot write there says so on stderr and logs in the fallback folder. After a midnight, each process of an uncompressed log can begin a file of its own in the new day's folder. What a program sets on `tl.logger` by hand (a level, a handler of its own) stays in its process, but for a forked worker.
+
+A worker, too, has one live log per name. Where it makes a logger of that `programName` itself, the lines go to that one's log. With `spawn` and `forkserver` what the script does outside `if __name__ == '__main__':` runs again for the workers, so a logger that is made there is made again. Where such a worker is handed several loggers of one name, as a pool's can be, the newest has the log.
+
+Copies, and loggers loaded from a pickle file, work alike: where the process has made a logger of that `programName`, they log to its file; else they open the file that the pickle names, or, on a later day, a new one in that day's folder.
 
 ## Log layout
 
@@ -107,7 +117,7 @@ A process that runs past midnight closes its file and continues in the new day's
 
 Neither a log file nor its day's folder is opened through a symlink (except on Windows), so a link planted in the log folder cannot redirect writes to another file or folder (the log folder itself may be a link). Still, avoid pointing `systemLogFileDir` (or running with the default `.`) at a directory other users can write to ([known](docs/limitations.md#a-log-folder-that-other-users-can-write-in-or-replace-is-not-safe-from-them)).
 
-The logger's own messages (the `Log file: …` banner, fallbacks, cleanup failures) go to **stderr**, so they never mix into a tool's piped stdout. The banner is hidden when `suppressPrintout` is on.
+The logger's own messages (the `Log file: …` banner, what a cleanup does, fallbacks and failures) go to **stderr**, so they never mix into a tool's piped stdout. The banner and what a cleanup does are hidden when `suppressPrintout` is on, failures are not.
 
 Log line format:
 
@@ -136,7 +146,7 @@ On initialization and at each midnight rollover, `{programName}_log/` is scanned
 1. **Delete** folders and archives older than `deleteLogAfterYears`
 2. **Compress** folders older than `compressLogAfterMonths` to `.tar.xz`
 
-Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder beside its own archive, such as one unpacked to read, is not compressed again. A name that is no day's (`notes`, or `2020-13-45`, which is no date) is left alone. The work runs in a background thread (at midnight the scan too); the program exits only after an archive in progress is finished, except one that an `atexit` callback's record starts at midnight (see above). `cleanup_old_logs()` runs the same maintenance synchronously.
+Folders with a file modified in the last 24 hours are left alone, in case another process is still writing there. A folder beside its own archive, such as one unpacked to read, is not compressed again. A name that is no day's (`notes`, or `2020-13-45`, which is no date) is left alone. Nothing is deleted while no day but today is of the last `deleteLogAfterYears` years (400 days for a shorter limit), as that is what a clock that is years ahead looks like: a warning says so, and a start on a later day within that time deletes as usual. The work runs in a background thread (at midnight the scan too); the program exits only after an archive in progress is finished, except one that an `atexit` callback's record starts at midnight (see above). `cleanup_old_logs()` runs the same maintenance synchronously.
 
 Nobody can read an archive who could not read every log and folder in it (except on Windows): one log of mode `0600` among open ones closes the whole archive to all but its owner. Of ACLs only Linux's POSIX ones count, not those of macOS or NFSv4: what only such an ACL closes, close by its mode too. Where `chmod` takes a file's NFSv4 ACL away (GPFS by default), an archive has none. When root archives a day that is one user's, and the archive is not open to all, it goes to that user. (No archive is given to id 65534, which is `nobody` or `nogroup`.) Users and groups that a rootless container or a systemd unit with `PrivateUsers=yes` shows as one `nobody` count as one: `chmod 600` a log that only some of them may read. Nobody else can give a file away: in a log folder that several users share, an archive of closed logs belongs to the user whose program made it, and the others read it through the group, where all that is closed in it has one group that may read it, the program's umask and `log_dir_mode` let that group read, and that user is in this group or the log folder is setgid to it. Where an ACL does not let the same people read all that is closed in the day, and new files in the log folder, the archive stays its owner's alone.
 
@@ -164,6 +174,8 @@ Logging methods (all accept `callerStackDepth=`):
 | `exception` (adds traceback) | `teeexception` (traceback in file, one-line summary on console) |
 | `log(msg, level)` | `teelog(msg, level)`, `printTable(data)` |
 
+A `level` is a name that `logging` knows, in any case (`'error'`, `'WARN'`, `'fatal'`), one that `logging.addLevelName` made, or a number (`logging.ERROR`). Anything else is logged as INFO, and a number from 1 to 9 as DEBUG.
+
 Public helpers: `abbreviate_filename`, `pretty_format_table`, `printWithColor`, `getCallerInfo`, `compress_folder`, `teeLogger`.
 
 ## Testing
@@ -183,6 +195,27 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.59 from 6.58
+
+Look at these first:
+
+- A logger handed to a worker process that `multiprocessing` starts with `spawn` (macOS, Windows) or `forkserver` (Linux, from Python 3.14) writes to the parent's log file. Up to 6.58 such a worker's lines were in no log, without a word (its warnings and errors went to stderr). If you made the worker send its records to the parent by a handler of your own on the logger of that `programName`, take that out, or they are in the log twice; one on the root logger gets them no longer, as in the parent. A logger loaded from a pickle file, in a process that has none of that name, now opens a log file too (one with the host's name in it, where 6.58 or older made the pickle): see [Worker processes](#worker-processes).
+- `log(msg, level)` and `teelog(msg, level)` take a level by any of its names: `'ERROR'`, `'warn'`, `'fatal'`, `logging.ERROR`. Up to 6.58 all but the five names in lower case were logged as INFO, and `teelog` with a number could raise an `AttributeError`. What reads the log for errors will find more of them. Nothing to change.
+- The cleanup's lines (`Compressing log dir …`, `Deleting log dir …`) go to stderr, as every message of the logger's own; up to 6.58 they went to stdout, among a tool's output. Nothing to change, unless something reads them there.
+- Nothing is deleted while no day but today is of the last `deleteLogAfterYears` years (400 days for a shorter limit). Up to 6.58, one start while the clock was years ahead deleted all logs of the program. Set such a clock right the same day: from the next day on old logs go as usual. A program that runs less often than that keeps its old logs: delete them by hand.
+
+Also mended, with nothing to change:
+
+- A program could hang as it ended, where something logs very late (an object's `__del__`): Python had cut a thread in the middle of its logging, the one that writes a compressed log or a daemon thread of the program's own, and the late line waited for it. In programs made to meet this, half of the runs and more never ended.
+- Where the clock change skips midnight (Chile, Cuba, Egypt, Lebanon, the Azores) and Python runs on musl (Alpine), every log call in the hour before raised a `RecursionError`.
+- The private folder under the system temp dir, where a program logs that cannot write in its log folder, is closed to other users. If your programs log there, upgrade.
+- A program that finds no folder at all to write in, no temp folder either, or whose current folder was removed, logs to stderr or in the fallback folder. It ended with an error as its logger was made.
+- A negative `deleteLogAfterYears` or `compressLogAfterMonths` means never, as `0` does. It took every day but those written to in the last 24 hours.
+- A cleanup no longer puts a day that was unpacked beside its archive over that archive when a network file system fails at the wrong moment; it asks only for the folders that are due whether it may write there; and it no longer calls one "not writable" that another program's cleanup has just taken.
+- A second logger of one `programName`, made while other threads log, loses none of their lines. Up to 6.58 those of the instant between the two log files were in neither.
+- A Ctrl-C during the switch at midnight, in a program that goes on, leaves the switch to the next record. Up to 6.58, `tl.logFileName` then named a file that was not there, until the next midnight.
+- `in_place_compression` takes `'gz'`, `'bzip2'` and any case (`'XZ'`), `systemLogFileDir=Path('/dev/null')` means no log file as the string does, and a table with colored cells lines up.
 
 ## Upgrading to 6.58 from 6.57
 

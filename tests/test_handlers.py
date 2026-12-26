@@ -27,6 +27,25 @@ def test_same_program_name_replaces_file_handler(tmp_path):
     close_tee_logger(tl2)
 
 
+def test_a_line_logged_while_a_second_logger_of_the_name_opens_its_log_is_kept(tmp_path, monkeypatch):
+    # up to 6.58 the first one's handler was gone by then: a line of another thread was in neither log
+    import Tee_Logger
+
+    first, real_open = make_tee_logger(tmp_path / "first", programName="second_one"), Tee_Logger._open_append_nofollow
+
+    def open_slowly(path):
+        first.logger.info("meanwhile")
+        return real_open(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Tee_Logger, "_open_append_nofollow", open_slowly)
+        second = make_tee_logger(tmp_path / "second", programName="second_one")
+    first.info("afterwards")
+    close_tee_logger(second)
+    assert "meanwhile\n" in read_log_text(Path(first.logFileName))
+    assert "afterwards\n" in read_log_text(Path(second.logFileName))
+
+
 @pytest.mark.skipif(os.name == "nt", reason="symlinks not asserted on Windows")
 def test_latest_symlink_points_at_active_log(tmp_path):
     tl = make_tee_logger(tmp_path, programName="symlink_me")
@@ -95,6 +114,72 @@ def test_rollover_at_midnight_moves_to_new_day(tmp_path, monkeypatch, backend):
         suffix = "" if backend is None else ".gz"
         latest = tmp_path / "roll_log" / ("roll_latest.log" + suffix)
         assert Path(os.path.join(latest.parent, os.readlink(latest))).resolve() == second_file.resolve()
+
+
+@pytest.fixture
+def skips_and_repeats_midnight(monkeypatch):
+    """A zone whose clock goes from 24:00 to 01:00 on one day of 2026, and from 24:00 back to 23:00 on another."""
+    import time
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("needs time.tzset")
+    was = os.environ.get("TZ")
+    os.environ["TZ"] = "AAA3BBB,M9.1.0/0,M4.1.0/0"
+    time.tzset()
+    yield {"skipped": time.mktime((2026, 9, 5, 12, 0, 0, 0, 0, -1)), "twice": time.mktime((2026, 4, 4, 12, 0, 0, 0, 0, -1))}
+    os.environ.pop("TZ")
+    if was is not None:
+        os.environ["TZ"] = was
+    time.tzset()
+
+
+def _musl_mktime(real):
+    """mktime() as musl has it: for a midnight beside a clock change, one that is an hour early."""
+    import time
+
+    def mktime(when):
+        moment = real(when)
+        skipped = tuple(time.localtime(moment)[:5]) != tuple(when[:5])
+        return moment - 3600 * (skipped or time.localtime(moment - 3601).tm_isdst != time.localtime(moment).tm_isdst)
+
+    return mktime
+
+
+@pytest.mark.parametrize("library", ["this one", "musl"])
+@pytest.mark.parametrize("day", ["skipped", "twice"])
+def test_the_next_midnight_is_the_first_moment_of_the_next_day(monkeypatch, skips_and_repeats_midnight, day, library):
+    # 6.58 took what mktime() answers: with musl a moment that was over, for the whole hour before the change
+    import time
+
+    import Tee_Logger
+
+    if library == "musl":
+        monkeypatch.setattr(time, "mktime", _musl_mktime(time.mktime))
+    noon = int(skips_and_repeats_midnight[day])
+    moments = range(noon, noon + 3 * 86400, 900)
+    dates = {moment: time.localtime(moment)[:3] for moment in moments}
+    for now in range(noon, noon + 2 * 86400 - 6 * 3600, 900):
+        first = next(moment for moment in moments if dates[moment] > dates[now])
+        assert Tee_Logger._next_midnight(now) == first, time.ctime(now)
+
+
+def test_a_log_call_in_the_hour_before_a_midnight_that_is_skipped_is_written(tmp_path, monkeypatch, skips_and_repeats_midnight):
+    # each switch to the new day's file logs a line, and that line began the next switch: a RecursionError in the program
+    import time
+
+    monkeypatch.setattr(time, "mktime", _musl_mktime(time.mktime))
+    now = skips_and_repeats_midnight["skipped"] + 11 * 3600 + 1800  # 23:30
+    monkeypatch.setattr(time, "time", lambda: now)
+    tl = make_tee_logger(tmp_path, programName="skipped")
+    first = Path(tl.logFileName)
+    tl.info("before the change")
+    assert Path(tl.logFileName) == first
+    now += 3600
+    tl.info("after the change")
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert "before the change\n" in read_log_text(first) and "after the change\n" in read_log_text(Path(tl.logFileName))
+    assert Path(tl.logFileName).parent.name == "2026-09-06"
 
 
 def test_a_users_own_file_handler_is_kept(tmp_path):
@@ -631,6 +716,79 @@ def test_the_first_record_after_midnight_logged_while_python_exits_stays_in_the_
     assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
     assert len(files) == 1, files
     assert "freed 0, finalizing=True\n" in read_log_text(files[0])
+
+
+@pytest.mark.parametrize("kind", ["gzip", "xz"])
+def test_a_program_ends_when_its_flushers_timer_runs_out_during_the_last_write(tmp_path, kind):
+    # up to 6.58 the flusher waited then for the handler's lock, got it as the write was done, and Python cut the thread
+    # with the lock in its hand: a record that a __del__ logged later waited for ever. The last write takes 0.6 s here.
+    import subprocess
+
+    script = tmp_path / "ends.py"
+    script.write_text(
+        "import sys, time, types\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
+        "from Tee_Logger import teeLogger\n"
+        f"tl = teeLogger({str(tmp_path)!r}, 'ends', in_place_compression={kind!r}, flush_interval=0.3, suppressPrintout=True)\n"
+        "handler, = tl.logger.handlers\n"
+        "handler._compress = lambda data, sleep=time.sleep, compress=handler._compress: (sleep(0.6), compress(data))[1]\n"
+        "class LogsWhenFreed:\n"
+        "    def __init__(self):\n"
+        "        self.tl = tl\n"
+        "    def __del__(self):\n"
+        "        self.tl.info('freed at the exit')\n"
+        "holder = sys.modules['exit_holder'] = types.ModuleType('exit_holder')\n"
+        "holder.obj = LogsWhenFreed()\n"
+        "del holder\n"
+        "tl.info('the last line')\n",
+        encoding="utf-8",
+    )
+    # 60 s turn a program that does not end into a failure
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
+    (log,) = find_log_files(tmp_path / "ends_log")
+    text = read_log_text(log)
+    assert text.index("the last line\n") < text.index("freed at the exit\n"), text
+
+
+@pytest.mark.parametrize("kind", [None, "gzip"])
+def test_a_program_ends_when_a_thread_was_cut_while_it_logged(tmp_path, kind):
+    # so it is with a daemon thread of the program's own that logs to the very end, with Python's own FileHandler too. Here
+    # one takes the handler's lock after logging.shutdown (which runs before what was registered before logging's import)
+    import subprocess
+
+    script = tmp_path / "cut.py"
+    script.write_text(
+        "import atexit, sys, threading, time, types\n"
+        "taken = threading.Event()\n"
+        "atexit.register(taken.wait, 20)\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
+        "from Tee_Logger import teeLogger\n"
+        f"tl = teeLogger({str(tmp_path)!r}, 'cut', in_place_compression={kind!r}, suppressPrintout=True)\n"
+        "handler, = tl.logger.handlers\n"
+        "def logs():\n"
+        "    while handler.stream is not None:\n"
+        "        time.sleep(0.001)\n"
+        "    handler.acquire()\n"
+        "    taken.set()\n"
+        "    time.sleep(1000)\n"
+        "threading.Thread(target=logs, daemon=True).start()\n"
+        "class LogsWhenFreed:\n"
+        "    def __init__(self):\n"
+        "        self.tl = tl\n"
+        "    def __del__(self):\n"
+        "        self.tl.info('freed at the exit')\n"
+        "holder = sys.modules['exit_holder'] = types.ModuleType('exit_holder')\n"
+        "holder.obj = LogsWhenFreed()\n"
+        "del holder\n"
+        "tl.info('the last line')\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert proc.returncode == 0 and not proc.stderr, proc.stderr.decode(errors="replace")
+    (log,) = find_log_files(tmp_path / "cut_log")
+    text = read_log_text(log)
+    assert text.index("the last line\n") < text.index("freed at the exit\n"), text
 
 
 @pytest.mark.parametrize("holder", ["module", "builtins"])

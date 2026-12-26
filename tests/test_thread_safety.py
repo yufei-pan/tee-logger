@@ -1606,6 +1606,31 @@ def test_a_failed_rollover_keeps_writing_the_old_log_and_retries_an_hour_later(t
     assert "an-hour-later" in read_log_text(second) and "an-hour-later" not in old_text
 
 
+@pytest.mark.parametrize("how", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("where", ["_open", "flush"])
+def test_a_ctrl_c_during_the_midnight_switch_leaves_it_to_the_next_record(tmp_path, monkeypatch, how, where):
+    # up to 6.58 the logger named the new day's file, which was not there, and wrote the old one until the next midnight
+    tl = make_tee_logger(tmp_path, in_place_compression="gzip", flush_interval=3600)
+    first, started = tl.logFileName, tl.currentDateTime
+    (handler,) = tl.logger.handlers
+
+    def interrupted():
+        raise how
+
+    now = time.time() + 2 * 86400
+    monkeypatch.setattr(time, "time", lambda: now)
+    with monkeypatch.context() as patch:
+        patch.setattr(handler, where, interrupted)
+        with pytest.raises(how):
+            tl.info("interrupted")
+    assert tl.logFileName == handler.baseFilename == first and tl.currentDateTime == started
+    tl.info("the next one")
+    monkeypatch.undo()
+    close_tee_logger(tl)
+    assert tl.logFileName == handler.baseFilename != first
+    assert "the next one\n" in read_log_text(Path(tl.logFileName))
+
+
 def test_a_rollover_does_not_wait_for_the_logging_module_lock(tmp_path, monkeypatch):
     # A signal handler that logs while its thread holds logging's own lock (in getLogger,
     # say) waits for a rollover another thread is doing; that rollover must not then

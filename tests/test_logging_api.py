@@ -1,7 +1,10 @@
+import logging
 import re
+from pathlib import Path
 
 import pytest
 
+from Tee_Logger import bcolors, printWithColor
 from log_utils import find_log_files, read_log_text
 
 
@@ -55,6 +58,37 @@ def test_log_and_teelog_levels(tee_factory, tmp_path, capsys):
     assert "tee-warn" in captured.out
     content = read_log_text(find_log_files(tmp_path / "api_levels_log")[-1])
     assert "plain-warn" in content and "tee-warn" in content
+
+
+@pytest.mark.parametrize("level, token, label, color", [
+    ("ERROR", "ERROR   ", "ERROR", "error"), ("Error", "ERROR   ", "ERROR", "error"), (logging.ERROR, "ERROR   ", "ERROR", "error"),
+    ("warn", "WARNING ", "WARN", "warning"), ("WARN", "WARNING ", "WARN", "warning"), (30, "WARNING ", "WARNING", "warning"),
+    ("fatal", "CRITICAL", "FATAL", "critical"), (50, "CRITICAL", "CRITICAL", "critical"), ("DEBUG", "DEBUG   ", "DEBUG", "debug"),
+    (35, "Level 35", "LEVEL 35", "warning"), ("OK", "INFO    ", "OK", "OKGREEN"),
+    ("tl_notice", "TL_NOTICE", "TL_NOTICE", "info"), ("Tl_Mixed", "Tl_Mixed", "TL_MIXED", "warning"),  # registered below
+    # nothing that is known: INFO, as ever; and no number is below what the logger writes
+    ("loud", "INFO    ", "LOUD", "info"), (None, "INFO    ", "NONE", "info"), (0, "INFO    ", "NOTSET", "info"),
+    ("notset", "INFO    ", "NOTSET", "info"), (5, "DEBUG   ", "LEVEL 5", "info"),
+], ids=repr)
+def test_a_level_is_a_name_in_any_case_or_a_number(tee_factory, tmp_path, capsys, level, token, label, color):
+    # up to 6.58 only the names in lower case were levels: any other was INFO in the file, and a number ended in an AttributeError
+    logging.addLevelName(25, "TL_NOTICE")
+    logging.addLevelName(36, "Tl_Mixed")
+    tl = tee_factory(programName="api_any", suppressPrintout=False)
+    tl.log("to the file", level)
+    tl.teelog("to both", level)
+    assert capsys.readouterr().out == f"[{label}] to both\n"
+    printWithColor("x", level, disable_colors=False)
+    assert capsys.readouterr().out == f"{getattr(bcolors, color)}x{bcolors.ENDC}\n"
+    lines = read_log_text(Path(tl.logFileName)).splitlines()[-2:]
+    assert [line.split(" ", 2)[2].split("]")[0] for line in lines] == ["[" + token] * 2, lines
+
+
+@pytest.mark.parametrize("level", ["ERROR", "warn", 40, 35])
+def test_an_error_by_any_of_its_names_is_written_at_once_in_a_compressed_log(tee_factory, tmp_path, level):
+    tl = tee_factory(programName="api_at_once", in_place_compression="gzip", flush_interval=3600)
+    tl.log("waits for nothing", level)
+    assert "waits for nothing\n" in read_log_text(Path(tl.logFileName))
 
 
 def test_a_broken_console_does_not_lose_the_file_record(tee_factory, tmp_path, monkeypatch):

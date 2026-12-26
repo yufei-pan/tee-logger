@@ -35,6 +35,11 @@ def _seed_day(logs_dir: Path, day: str, text: str = "old", fresh: bool = False):
     return day_dir
 
 
+def _seed_yesterday(logs_dir: Path):
+    """The folder of the day before, as nearly every program has one: where no other day is recent, no log is deleted."""
+    return _seed_day(logs_dir, (datetime.date.today() - datetime.timedelta(days=1)).isoformat())
+
+
 def _archive_members(archive: Path):
     with tarfile.open(archive, "r:xz") as tar:
         return {m.name: (tar.extractfile(m).read() if m.isfile() else None) for m in tar.getmembers()}
@@ -129,6 +134,7 @@ def test_constructor_does_not_wait_for_cleanup(tmp_path, monkeypatch):
 def test_cleanup_failure_is_reported(tmp_path, monkeypatch, capsys):
     logs_dir = tmp_path / "rep_log"
     _seed_day(logs_dir, "2000-01-01")
+    _seed_yesterday(logs_dir)
     tl = make_tee_logger(tmp_path, programName="rep")
 
     def broken_rmtree(path, *a, **k):
@@ -415,6 +421,7 @@ def test_cleanup_leaves_fresh_claim_alone(tmp_path):
     name = "claim_fresh"
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1, deleteLogAfterYears=1)
+    _seed_yesterday(logs_dir)
     claim = logs_dir / "2020-06-01.compressing-99999"
     _seed_day(claim, "2020-06-01")  # claim dir itself keeps a fresh mtime: someone is working on it
     tl.cleanup_old_logs()
@@ -464,6 +471,7 @@ def test_cleanup_skips_recently_written_folder(tmp_path, setting):
     name = "busy_" + setting
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, **{setting: 1})
+    _seed_yesterday(logs_dir)
     _seed_day(logs_dir, "2020-06-01", text="still being written", fresh=True)
     tl.cleanup_old_logs()
     assert (logs_dir / "2020-06-01" / "sample_2020-06-01.log").read_text() == "still being written\n"
@@ -476,6 +484,7 @@ def test_a_day_that_another_program_takes_away_meanwhile_is_passed_over(tmp_path
     # 6.57 raised FileNotFoundError into the program, and left the other days undone
     tl = make_tee_logger(tmp_path, programName="taken", **{setting: 1})
     logs_dir = tmp_path / "taken_log"
+    _seed_yesterday(logs_dir)
     first = _seed_day(logs_dir, "2020-06-01")
     _seed_day(logs_dir, "2020-06-02")
     real_access = os.access
@@ -543,10 +552,127 @@ def test_a_log_unpacked_beside_its_days_archive_does_not_replace_the_archive(tmp
     tl.cleanup_old_logs()
     assert archive.read_bytes() == before and [p.name for p in day.iterdir()] == ["sample_2020-06-01.log"]
     tl.deleteLogAfterYears = 1
+    _seed_yesterday(logs_dir)
     tl.cleanup_old_logs()
     close_tee_logger(tl)
     assert not archive.exists() and not day.exists()
     assert f"Skipping {day} as its archive is there" in Path(tl.logFileName).read_text(encoding="utf-8")
+
+
+def test_an_archive_that_cannot_be_looked_at_is_not_replaced(tmp_path, monkeypatch):
+    # an error of a network file system for one look: 6.58 took it for "no archive there"
+    tl = make_tee_logger(tmp_path, programName="stale", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "stale_log"
+    _seed_day(logs_dir, "2020-06-01", text="unpacked")
+    archive = logs_dir / "2020-06-01.tar.xz"
+    archive.write_text("the whole day")
+    real_exists, real_stat = os.path.exists, os.stat
+
+    def look(path, *args, **kwargs):
+        if path == str(archive):
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", look)
+        patch.setattr(os.path, "exists", lambda path: path != str(archive) and real_exists(path))  # (C code in newer Pythons)
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert archive.read_text() == "the whole day" and (logs_dir / "2020-06-01").is_dir()
+
+
+@pytest.mark.parametrize("setting", ["compressLogAfterMonths", "deleteLogAfterYears"])
+def test_a_negative_limit_is_never(tmp_path, setting):
+    # up to 6.58 every day, today's too, was older than that
+    tl = make_tee_logger(tmp_path, programName="never", **{setting: -1})
+    logs_dir = tmp_path / "never_log"
+    _seed_day(logs_dir, "2020-06-01")
+    _seed_yesterday(logs_dir)
+    (logs_dir / "2020-05-01.tar.xz").write_text("an archive")
+    before = sorted(os.listdir(str(logs_dir)))
+    tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert sorted(os.listdir(str(logs_dir))) == before
+
+
+@pytest.mark.parametrize("years", [2, 0.02])
+def test_a_start_with_the_clock_years_ahead_deletes_no_log(tmp_path, monkeypatch, capsys, years):
+    # a slip in a date, or a clock that is set right only later: 6.58 deleted all that the program had logged, as too old
+    logs_dir = tmp_path / "ahead_log"
+    _seed_yesterday(logs_dir)
+    _seed_day(logs_dir, (datetime.date.today() - datetime.timedelta(days=20)).isoformat())
+    (logs_dir / "2020-06-01.tar.xz").write_text("an archive")
+    before = sorted(os.listdir(str(logs_dir)))
+    later = time.time() + 30 * 365 * 86400
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "time", lambda: later)
+        for _ in range(2):  # one more on the same day finds the folder that the first made
+            tl = make_tee_logger(tmp_path, programName="ahead", deleteLogAfterYears=years, suppressPrintout=False)
+            tl._next_rollover = 0  # (the constructor asks another clock for the day: this makes the wrong day's folder, and scans)
+            tl.info("under the wrong clock")
+            close_tee_logger(tl)
+    today = time.strftime("%Y-%m-%d", time.localtime(later))
+    assert (logs_dir / today).is_dir()
+    left = sorted(name for name in os.listdir(str(logs_dir)) if name[0].isdigit() and name != today)
+    assert left == sorted(set(before + [datetime.date.today().isoformat()]))
+    assert "Not deleting old log dirs" in capsys.readouterr().err
+    assert "[WARNING ]" in Path(tl.logFileName).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("days, years", [(30, 0.02), (366, 1)], ids=["once a month", "once a year"])
+def test_a_short_limit_deletes_the_logs_of_a_program_that_seldom_runs(tmp_path, days, years):
+    logs_dir = tmp_path / "seldom_log"
+    for runs in (1, 2):
+        _seed_day(logs_dir, (datetime.date.today() - datetime.timedelta(days=days * runs)).isoformat())
+    tl = make_tee_logger(tmp_path, programName="seldom", deleteLogAfterYears=years)
+    close_tee_logger(tl)
+    assert [p.name for p in logs_dir.iterdir() if p.is_dir()] == [datetime.date.today().isoformat()]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can write anywhere")
+def test_only_a_folder_that_is_due_is_asked_for_and_one_that_is_gone_is_passed_over(tmp_path, monkeypatch):
+    # up to 6.58 each start asked the file system for every day there was, and called a day "not writable" that another
+    # program's cleanup had just claimed
+    tl = make_tee_logger(tmp_path, programName="due", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "due_log"
+    young, taken, closed = _seed_yesterday(logs_dir), _seed_day(logs_dir, "2020-06-01"), _seed_day(logs_dir, "2020-06-02")
+    young.chmod(0o500)
+    closed.chmod(0o500)
+    asked, real_listdir, real_access = [], os.listdir, os.access
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        if path == str(logs_dir) and taken.exists():
+            shutil.rmtree(str(taken))
+        return names
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", listdir)
+        patch.setattr(os, "access", lambda path, mode: asked.append(path) or real_access(path, mode))
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert asked == [str(taken), str(closed)]
+    lines = [line for line in Path(tl.logFileName).read_text(encoding="utf-8").splitlines() if "Skipping" in line]
+    assert len(lines) == 1 and f"Skipping {closed} as it is not writable" in lines[0], lines
+
+
+@pytest.mark.parametrize("suppressed", [False, True])
+def test_the_cleanups_lines_go_to_stderr(tmp_path, capsys, suppressed):
+    # they came between the lines of a tool whose stdout another program reads
+    logs_dir = tmp_path / "tidy_log"
+    due = (datetime.date.today() - datetime.timedelta(days=400)).isoformat()
+    _seed_day(logs_dir, due)
+    _seed_day(logs_dir, "2010-06-01")
+    _seed_yesterday(logs_dir)
+    tl = make_tee_logger(tmp_path, programName="tidy", compressLogAfterMonths=1, deleteLogAfterYears=12, suppressPrintout=suppressed)
+    tl.teeprint("the tool's own line")
+    close_tee_logger(tl)
+    out, err = capsys.readouterr()
+    assert out == ("" if suppressed else "[INFO] the tool's own line\n")
+    lines = ["Deleting log dir 2010-06-01 as it is older than 12 years", f"Compressing log dir {due} as it is older than 1 months"]
+    assert err.splitlines()[1:] == ([] if suppressed else ["[INFO] " + line for line in lines])
+    text = Path(tl.logFileName).read_text(encoding="utf-8")
+    assert all(line + "\n" in text for line in lines), text
 
 
 # --- the archive is on disk before the logs go (6.45) ---
@@ -819,6 +945,7 @@ def test_cleanup_leaves_a_folder_named_with_other_digits(tmp_path):
     name = "other_digits"
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, deleteLogAfterYears=1)
+    _seed_yesterday(logs_dir)
     old = _seed_day(logs_dir, "2020-06-01")
     others = [logs_dir / "２０２０-０６-０１", logs_dir / "٢٠٢٠-٠٦-٠١"]
     for other in others:
@@ -830,11 +957,11 @@ def test_cleanup_leaves_a_folder_named_with_other_digits(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
-def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stdout_write(tmp_path, monkeypatch):
+def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stderr_write(tmp_path, monkeypatch):
     # the first record after midnight begins that day's cleanup, and a signal handler's record does
-    # it inside whatever its thread was doing. 6.48 scanned the folder right there: inside a stdout
-    # write, the scan's "Compressing log dir" line met "reentrant call", and the cleanup waited for
-    # the next midnight. The signal is sent from inside stdout's raw write.
+    # it inside whatever its thread was doing. 6.48 scanned the folder right there: inside a write to the
+    # stream that the scan's "Compressing log dir" line goes to (stdout then, stderr from 6.59), that line
+    # meets "reentrant call". The signal is sent from inside stderr's raw write.
     name = "sig_cleanup"
     logs_dir = tmp_path / f"{name}_log"
     day = (datetime.date.today() - datetime.timedelta(days=29)).isoformat()
@@ -852,9 +979,7 @@ def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stdout_write
             printed.append(bytes(data))
             return len(data)
 
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
-    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(SignalingRaw(), 16), encoding="utf-8",
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(io.BufferedWriter(SignalingRaw(), 16), encoding="utf-8",
                                                         write_through=True))
     tl = make_tee_logger(tmp_path, program_name=name, suppressPrintout=False, compressLogAfterMonths=1)
     assert (logs_dir / day).is_dir()
@@ -863,18 +988,20 @@ def test_a_signal_handlers_midnight_cleans_up_when_it_interrupted_a_stdout_write
     old = signal.signal(signal.SIGUSR1, lambda signum, frame: tl.info("after-midnight"))
     armed.append(True)
     try:
-        print("a line of the program's own, longer than the buffer")
+        print("a line of the program's own, longer than the buffer", file=sys.stderr)
     finally:
         sent = not armed
         del armed[:]  # a print held back in a buffer sends no signal once the handler is gone
         signal.signal(signal.SIGUSR1, old)
     wait_for_cleanup()
+    sys.stderr.flush()
     monkeypatch.undo()
     close_tee_logger(tl)
+    said = b"".join(printed).decode("utf-8")
     assert sent, "the signal was not sent"
-    assert "Failed" not in errors.getvalue() and "Logging error" not in errors.getvalue(), errors.getvalue()
+    assert "Failed" not in said and "Logging error" not in said, said
     assert (logs_dir / f"{day}.tar.xz").exists() and not (logs_dir / day).exists()
-    assert f"Compressing log dir {day}".encode() in b"".join(printed)
+    assert f"Compressing log dir {day}" in said, said
     text = Path(tl.logFileName).read_text(encoding="utf-8")  # the new day's file holds both records
     assert "after-midnight" in text and f"Compressing log dir {day}" in text, text
 

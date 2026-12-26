@@ -125,6 +125,36 @@ def test_the_private_fallback_is_closed_whatever_the_mode(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("umask", [0], indirect=True)
+@pytest.mark.parametrize("found", ["nothing", "no temp folder", "an open folder", "a link"])
+def test_the_private_fallback_is_closed_at_each_midnight_too(tmp_path, monkeypatch, capsys, umask, found):
+    (tmp_path / "a_file").write_text("")
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(Tee_Logger.tempfile, "gettempdir", lambda: str(temp))
+    tl = make_tee_logger(tmp_path, programName="mode_midnight", systemLogFileDir=str(tmp_path / "a_file" / "logs"))
+    private, first = Path(tl.systemLogFileDir), tl.logFileName
+    private.rename(tmp_path / "taken away")  # by the user, or by whatever tidies the temp folder
+    if found == "no temp folder":  # (a job's own, which goes with the job)
+        temp.rmdir()
+    elif found == "an open folder":
+        private.mkdir()
+        assert _mode(private) == 0o777
+    elif found == "a link":
+        (tmp_path / "elsewhere").mkdir()
+        private.symlink_to(tmp_path / "elsewhere")
+    capsys.readouterr()
+    _log_later(tl, monkeypatch, "after midnight")
+    err = capsys.readouterr().err
+    if found == "a link":  # refused, as at the start: the log in use is written on
+        assert not list((tmp_path / "elsewhere").iterdir()) and tl.logFileName == first
+        assert "Failed to roll over" in err and "it is not a directory" in err
+        assert "after midnight\n" in read_log_text(Path(str(first).replace(str(private), str(tmp_path / "taken away"))))
+    else:
+        assert _mode(private) == 0o700 and Path(tl.logFileDir).parent.parent == private and err == ""
+        assert "after midnight\n" in read_log_text(Path(tl.logFileName))
+
+
+@pytest.mark.parametrize("umask", [0], indirect=True)
 @pytest.mark.parametrize("given, in_use", [
     ("700", 0o700), ("0o700", 0o700), (0o750, 0o750), ("0750", 0o750), ("2750", 0o750), (0o1777, 0o777),
 ], ids=repr)
