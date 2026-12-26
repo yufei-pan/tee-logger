@@ -1,0 +1,14 @@
+# tee-logger 6.59: its section of docs/progress.md as it stood at the release
+
+Moved here word for word on 2026-12-25; the release: docs/progress-closed.md.
+
+### tee-logger 6.59 (after 6.58)
+- **What a fresh reader found in 6.57's code** (whole, 2026-12-24; a limit cut it short, its report written from what it had read; another reads what was left). Nothing was run: each finding is run first, then mended. All but the third are older than 6.56. State: built, reviewed and re-read (2026-12-25), both mends in, as one commit (feat/659r; a logger that is only loaded holds no file open until its first line); the whole suites passed on it at first runs (3.14 631, as root 646, 3.11, 3.9 and 3.6). The Mac: 573 passed on 3.11 and on 3.9.6 (580 with `xz`), and lines of `spawn` workers and the end of programs by hand. Left: speed on a quiet host, CentOS 7, the release. From: the user, 2026-12-25, typed to chief: "for the reviews and unfinished works, I think we should still finish them."
+  - The log's descriptor stayed non-blocking for its whole life: on Lustre a write can fail while `lfs migrate` moves the log (by reading, not run). Mended in 6.58.
+  - A program that logs while Python ends can hang there, very rarely (the thread that flushes a compressed log ends with the handler's lock in its hand).
+  - A cleanup whose look at an archive fails (a network file system) can write a day anew over the archive that is there.
+  - A negative `deleteLogAfterYears` or `compressLogAfterMonths` takes everything, where the operator may mean "never"; each start asks the file system about every dated entry before it knows that it is due; a Ctrl-C at the midnight switch.
+  - What could go: the ladder of short forms for long line numbers; simple-iotest archives files that are compressed already.
+  - From the second reader: a start while the clock is years ahead takes a program's whole log history (the cleanup is to delete nothing when no other day is younger than the limit); without any folder that can be written the logger ends the program in place of logging to stderr; a level name in capitals (`'ERROR'`) is logged as INFO; between two hosts on NFS appends can overwrite each other (a known limitation to propose).
+  - From other readers, run on 6.58 on 2026-12-25 (first of these): a logger handed to a worker process that is started with `spawn` or `forkserver` writes nothing to the log file, without a word, and `forkserver` is the default on Linux from Python 3.14 on; where a clock change removes midnight and the C library answers with a moment before it (musl, as in Alpine), every log call in the hour before ends in a RecursionError (Santiago, Havana, Cairo, Beirut, the Azores); the clean-up's own lines go to stdout, where README says stderr; `log(x, 40)`, `warn` and `fatal` are logged as INFO, as a level in capitals is.
+
