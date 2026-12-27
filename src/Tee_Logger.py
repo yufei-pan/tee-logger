@@ -1662,7 +1662,7 @@ class teeLogger:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
             elif kind != '.tar.xz' and age > compressAfter:
-                if dirName + '.tar.xz' in names:  # unpacked, perhaps one log only: it must not replace the archive
+                if dirName + '.tar.xz' in names:  # unpacked, perhaps one log only: compress_folder() would put it back
                     self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
                     continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
