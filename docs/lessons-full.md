@@ -88,3 +88,11 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it took the clock for the truth in the one step that cannot be taken back, while the folder it was cleaning told better: a program that logs has a day that is not old.
 - What it costs: a program that runs less often than the limit keeps its old logs until somebody deletes them. A clock that is wrong for days is not found out from the second day on.
 - Lesson: before an age decides what is destroyed, hold the clock against the data: where everything is too old at once, the clock is what is wrong.
+
+## 2026-12-27 tee-logger: A day that is there twice
+- Changed: a cleanup, and `compress_folder()` called by a program, never replaces an archive. The new one gets its name by a hard link, which fails where the name is taken, in the place of a rename, which does not. Where the archive that is there holds other logs, the folder is put back beside it.
+- Why we had to change: a day can be there twice, in the claim that a killed cleanup left and as a new folder beside it (put back by hand, or made under a clock that repeats the date). One cleanup archived both, the second over the first, whose logs were gone: with every kind of log, and in each of 600 rounds of two cleanups at once (run).
+- Original design was wrong because: 6.56 looked for the archive as the work was planned, and for a folder only. By the time an archive was written that look was old, and a claim was taken for one more try at whatever archive was there.
+- What was tried: one more look just before the rename still lost a log in 10 to 11 of 100 rounds with two cleanups at once; the link in none of 10,000. And "never, whatever it holds" would have left a folder behind wherever a run was killed between its archive's name and the end of its claim: 28 of 265 claims that kills at random moments left (days of 1 KB). So an archive with the same bytes counts as done.
+- What it costs: a file system without hard links keeps the look and the rename.
+- Lesson: a result takes its name by a call that fails where the name is taken (a hard link, an exclusive create): a look and then a rename replaces what came in between. And what is there already is one's own earlier try only where it holds the same.

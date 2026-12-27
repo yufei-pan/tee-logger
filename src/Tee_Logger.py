@@ -30,7 +30,6 @@ import os
 import logging
 import inspect
 import re
-import base64
 import math
 import functools
 import importlib
@@ -46,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.59'
+version = '6.60'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -109,17 +108,16 @@ def _level_number(level):
 def abbreviate_filename(filename,lineNumber, target_length=15):
     """Return a fixed-width ``filename:line`` label for log records.
 
-    Long module names and line numbers are shortened to fit ``target_length``
-    characters using camel-case abbreviation, hex, base64, or scientific
-    notation as needed.
+    A long module name is shortened to fit, by its words (camel case, ``_``, ``-``), then cut.
+    The line number is always whole.
 
     Args:
         filename: Source file name (extension is stripped).
         lineNumber: Line number in that file.
-        target_length: Total width of the returned label.
+        target_length: Total width of the returned label; a line number that does not fit makes it wider.
 
     Returns:
-        A left-padded string of length ``target_length``.
+        The label, filled up with spaces to ``target_length``.
 
     Examples:
         >>> abbreviate_filename('my_long_module_name.py', 42)
@@ -144,41 +142,8 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         if len(parts) > 1:
             return ''.join(parts[:-1])
         return name
-    def shorten_line_number(lineNumber,target_length=5):
-        if len(str(lineNumber)) <= target_length:
-            return str(lineNumber)
-        # we will try to use hex number to represent the line number first
-        newLineNumber = hex(lineNumber)
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        newLineNumber = newLineNumber[1:] # remove the 0
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        newLineNumber = int_to_base64(lineNumber)
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        # if all else fails, we will use scientific notation
-        # find the exponent
-        exp = math.floor(math.log10(lineNumber))
-        # produce the scientific notation with highest precision available for the target length
-        availble_mantissa_length = target_length - 4 - len(str(exp))
-        if availble_mantissa_length >= 0:
-            return f'{lineNumber:.{availble_mantissa_length}e}'
-        else:
-            # return the exponent with the maximum availble length
-            return f'e{exp}'[:target_length]
-    def int_to_base64(n):
-        # Determine the number of bytes needed to represent the integer
-        num_bytes = (n.bit_length() + 7) // 8
-        # Convert the integer to bytes
-        byte_array = n.to_bytes(num_bytes, byteorder='big')
-        # Encode the bytes using base64
-        b64_encoded = base64.b64encode(byte_array)
-        # Convert the base64 bytes to a string and return it
-        return b64_encoded.decode('ascii')
-    # if the lineNumber length is greater than half of the max_length, we shorten the line number as well
-    lineNumberStr = shorten_line_number(int(lineNumber), target_length=target_length//2)
-    fileNameMaxLen = target_length - len(lineNumberStr) - 1
+    lineNumberStr = str(int(lineNumber))
+    fileNameMaxLen = max(target_length - len(lineNumberStr) - 1, 0)
     # Continue abbreviating until the filename is under the max length
     while len(filename) > fileNameMaxLen:
         abbreviated = abbreviate_last_word(filename)
@@ -188,7 +153,6 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         filename = abbreviated
     # Truncate the filename if it is still too long
     filename = filename[:fileNameMaxLen]
-    lineNumberStr = shorten_line_number(int(lineNumber), target_length=target_length - len(filename) -1)
     strOut = f"{filename}:{lineNumberStr}".ljust(target_length)
     return strOut
 
@@ -513,6 +477,27 @@ class _Folder:
     def move(self, name, to, newName):
         os.replace(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd)
 
+    def place(self, name, to, newName):
+        """Give the file ``name`` the name ``newName`` in ``to``. One there with other content is never replaced: it raises then.
+
+        ``name`` may stay as a second name: the caller removes this folder.
+        """
+        try:  # fails where the name is taken, at that very moment too; ``move()`` would take it from the other file
+            os.link(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd, follow_symlinks=False)
+            return
+        except FileExistsError:
+            pass
+        except Exception:  # no hard links here (FAT, some network file systems): only another program at this very moment is not seen
+            if newName not in to.names():
+                self.move(name, to, newName)
+                return
+        with self.open(name, 'rb') as ours, to.open(newName, 'rb') as there:
+            one = other = b'-'
+            while one and one == other:
+                one, other = ours.read(1 << 20), there.read(1 << 20)
+        if one != other:
+            raise OSError(f'{newName} is there and differs, so both are kept')
+
 def _acl(fd, need):
     """Whom the ACL of an open file or folder names, its own group too, and whether each has the rights ``need``."""
     try:
@@ -638,16 +623,17 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     The folder is first claimed by moving it into ``YYYY-MM-DD.compressing-<pid>/``.
     That rename is atomic, so two processes cleaning up at once never archive the
     same folder. The archive is written to a temporary file inside the claim and
-    renamed into place, over one that is there, only once complete; only then is the
-    claim removed (via a ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the
-    folder is moved back. ``folderPath`` may also be a claim a crashed process left behind.
+    gets its name only once complete; only then is the claim removed (via a
+    ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the folder is moved back.
+    An archive that is there is never replaced (without hard links: unless another program puts it there at that very instant): if it differs, the folder is
+    moved back too. ``folderPath`` may also be a claim a crashed process left behind.
 
     The logs are removed only after the archive's data and its name are on disk: the
-    temporary archive is fsynced before it is renamed into place, and the directory
-    is fsynced after. A rename does not flush the file's data, so without that a
-    crash soon after could leave an empty archive and no logs. If the directory sync
-    fails, the claim is left as it is; a stale claim is taken over by a later
-    cleanup, which archives the folder again.
+    temporary archive is fsynced before it gets its name, and the directory is fsynced
+    after. A new name does not flush the file's data, so without that a crash soon after
+    could leave an empty archive and no logs. If the directory sync fails, the claim is
+    left as it is; a stale claim is taken over by a later cleanup, which archives the
+    folder again.
 
     A symbolic link in the folder is stored as a link, and nothing behind one is read or
     moved, whoever puts it there and whenever (except on Windows). The compression is
@@ -692,12 +678,13 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
                 if day in claim.names():
                     try:
                         _write_archive(claim, day, tmpArchive, mode)
+                        # the archive of a run that was killed before it could remove its claim is as good; any other one is of other logs
+                        claim.place(tmpArchive, logs, archive)
                     except Exception as e:
                         _report(f'Failed to compress folder {folderPath} due to {str(e) or repr(e)}', 'error', disable_colors)
                         claim.move(day, logs, day)  # so a later run can retry
                         shutil.rmtree(claim.name, ignore_errors=True)
                         return False
-                    claim.move(tmpArchive, logs, archive)
                     if _HOLDS_FOLDERS:  # (Windows cannot open a folder to sync it)
                         _fsync(logs.fd)  # an OSError here leaves the claim, with the logs in it
                 archived = archive in logs.names()  # not for a run that ended before it moved the day into its claim
@@ -1675,7 +1662,10 @@ class teeLogger:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
             elif kind != '.tar.xz' and age > compressAfter:
-                if dirName + '.tar.xz' in names:  # unpacked, perhaps one log only: it must not replace the archive
+                day = _log_dir_date_key(dirName)
+                # unpacked, perhaps one log only: compress_folder() would put it back. And a claim beside the two waits, as its day
+                # could not even be put back: each cleanup would pack it again, and leave that copy in it
+                if day in names and day + '.tar.xz' in names and (not kind or os.path.lexists(os.path.join(currentPath, day))):
                     self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
                     continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'
