@@ -30,7 +30,6 @@ import os
 import logging
 import inspect
 import re
-import base64
 import math
 import functools
 import importlib
@@ -109,17 +108,16 @@ def _level_number(level):
 def abbreviate_filename(filename,lineNumber, target_length=15):
     """Return a fixed-width ``filename:line`` label for log records.
 
-    Long module names and line numbers are shortened to fit ``target_length``
-    characters using camel-case abbreviation, hex, base64, or scientific
-    notation as needed.
+    A long module name is shortened to fit, by its words (camel case, ``_``, ``-``), then cut.
+    The line number is always whole.
 
     Args:
         filename: Source file name (extension is stripped).
         lineNumber: Line number in that file.
-        target_length: Total width of the returned label.
+        target_length: Total width of the returned label; a line number that does not fit makes it wider.
 
     Returns:
-        A left-padded string of length ``target_length``.
+        The label, filled up with spaces to ``target_length``.
 
     Examples:
         >>> abbreviate_filename('my_long_module_name.py', 42)
@@ -144,41 +142,8 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         if len(parts) > 1:
             return ''.join(parts[:-1])
         return name
-    def shorten_line_number(lineNumber,target_length=5):
-        if len(str(lineNumber)) <= target_length:
-            return str(lineNumber)
-        # we will try to use hex number to represent the line number first
-        newLineNumber = hex(lineNumber)
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        newLineNumber = newLineNumber[1:] # remove the 0
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        newLineNumber = int_to_base64(lineNumber)
-        if len(newLineNumber) <= target_length:
-            return newLineNumber
-        # if all else fails, we will use scientific notation
-        # find the exponent
-        exp = math.floor(math.log10(lineNumber))
-        # produce the scientific notation with highest precision available for the target length
-        availble_mantissa_length = target_length - 4 - len(str(exp))
-        if availble_mantissa_length >= 0:
-            return f'{lineNumber:.{availble_mantissa_length}e}'
-        else:
-            # return the exponent with the maximum availble length
-            return f'e{exp}'[:target_length]
-    def int_to_base64(n):
-        # Determine the number of bytes needed to represent the integer
-        num_bytes = (n.bit_length() + 7) // 8
-        # Convert the integer to bytes
-        byte_array = n.to_bytes(num_bytes, byteorder='big')
-        # Encode the bytes using base64
-        b64_encoded = base64.b64encode(byte_array)
-        # Convert the base64 bytes to a string and return it
-        return b64_encoded.decode('ascii')
-    # if the lineNumber length is greater than half of the max_length, we shorten the line number as well
-    lineNumberStr = shorten_line_number(int(lineNumber), target_length=target_length//2)
-    fileNameMaxLen = target_length - len(lineNumberStr) - 1
+    lineNumberStr = str(int(lineNumber))
+    fileNameMaxLen = max(target_length - len(lineNumberStr) - 1, 0)
     # Continue abbreviating until the filename is under the max length
     while len(filename) > fileNameMaxLen:
         abbreviated = abbreviate_last_word(filename)
@@ -188,7 +153,6 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         filename = abbreviated
     # Truncate the filename if it is still too long
     filename = filename[:fileNameMaxLen]
-    lineNumberStr = shorten_line_number(int(lineNumber), target_length=target_length - len(filename) -1)
     strOut = f"{filename}:{lineNumberStr}".ljust(target_length)
     return strOut
 

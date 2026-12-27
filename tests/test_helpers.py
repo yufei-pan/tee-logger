@@ -80,6 +80,24 @@ def test_abbreviate_filename_keeps_numbered_scripts_distinct():
     assert one != two
 
 
+@pytest.mark.parametrize(
+    "filename,line,width,expected",
+    [
+        # up to 6.59 as base64: app:MDk=, WP1:AeJA, MyLMN:EtaH
+        ("app.py", 12345, 8, "A:12345 "),
+        ("worker_process_1.py", 123456, 9, "WP:123456"),
+        ("my_long_module_name.py", 1234567, 12, "MLMN:1234567"),
+        # it does not fit: whole all the same, where a cut name of digits would have hidden it
+        ("1234567890123456.py", 12345, 5, ":12345"),
+        # at the default width, as ever
+        ("worker_process_1.py", 123456, 15, "WorkerP1:123456"),
+        ("my_long_module_name.py", 1234567, 15, "MyLMN:1234567  "),
+    ],
+)
+def test_abbreviate_filename_shows_the_line_number_whole_at_any_width(filename, line, width, expected):
+    assert abbreviate_filename(filename, line, width) == expected
+
+
 def test_pretty_format_table_header_shorter_than_rows_is_padded():
     out = pretty_format_table([["x", "y"], ["1", "2"]], header=["a"])
     assert out == "a |  \n--+--\nx | y\n1 | 2\n"

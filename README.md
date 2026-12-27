@@ -84,7 +84,7 @@ tl = teeLogger(noLog=True)
 | `compressLogAfterMonths` | `2` | Archive day-folders older than N months (`0` or less = off) |
 | `deleteLogAfterYears` | `2` | Delete day-folders older than N years (`0` or less = off) |
 | `noLog` | `False` | Disable file logging |
-| `fileDescriptorLength` | `15` | Width of `file:line` in log records |
+| `fileDescriptorLength` | `15` | Width of `file:line` in log records: the file name is shortened to fit, the line number never |
 | `encoding` | `'utf-8'` | Log file encoding; `'locale'` is the locale's. A byte order mark (`utf-16`, `utf-32`, `utf-8-sig`) goes at the start of a new file, not before each record (writers that start a file together can each write one, rarely none). An unknown name is reported at the start, and the log is written in utf-8 |
 | `collapse_single_day_logs` | auto | One file per day when compressing in-place |
 | `log_dir_mode` | `None` (the umask's) | Mode, less the umask, of every folder Tee_Logger makes, missing parents too: `0o700` keeps the logs in them, and the archives it makes of them, readable by their owner alone. A string is octal (`'0700'`); a value that keeps the owner out, such as `700` without the `0o`, is reported at the start, and `0o700` is used. A folder that is there keeps its mode, and log files have the umask's. On Windows only `0o700` has an effect, from Python 3.13 (3.12.4, 3.11.10) |
@@ -200,6 +200,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 - A day that was there twice could lose the logs of one of the two. Beside the `2025-06-01.compressing-<pid>` that a killed cleanup had left, there was a new `2025-06-01`: put back by hand, or made under a clock that repeated the date. Up to 6.59 both were archived under one name, and the second archive replaced the first. To tell: your logs have `Compressing log dir 2025-06-01 as …` twice, then `Compressing log dir 2025-06-01.compressing-…`; `tar -tvf` shows what is left. Now an archive is never replaced: the second folder stays beside it, with a line on stderr, until it is old enough to be deleted. Nothing to change.
 - `compress_folder()`, where your own code calls it, returns False for a day whose archive is there with other logs, and leaves both. It replaced the archive: remove that one first if you mean to.
+- With a `fileDescriptorLength` of 13 or less, a long line number is shown as it is, and the file name gets shorter for it: `A:12345`, where 6.59 had `app:MDk=` (at 8, from line 10,000 on). At the default of 15 nothing changes.
 
 ## Upgrading to 6.59 from 6.58
 
