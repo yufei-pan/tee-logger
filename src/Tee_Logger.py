@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.59'
+version = '6.60'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -496,7 +496,7 @@ class _Folder:
             while one and one == other:
                 one, other = ours.read(1 << 20), there.read(1 << 20)
         if one != other:
-            raise OSError(f'{newName} is there, with other logs in it')
+            raise OSError(f'{newName} is there and differs, so both are kept')
 
 def _acl(fd, need):
     """Whom the ACL of an open file or folder names, its own group too, and whether each has the rights ``need``."""
@@ -625,7 +625,7 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     same folder. The archive is written to a temporary file inside the claim and
     gets its name only once complete; only then is the claim removed (via a
     ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the folder is moved back.
-    An archive that is there is never replaced: if it holds other logs, the folder is
+    An archive that is there is never replaced (without hard links: unless another program puts it there at that very instant): if it differs, the folder is
     moved back too. ``folderPath`` may also be a claim a crashed process left behind.
 
     The logs are removed only after the archive's data and its name are on disk: the
@@ -1662,7 +1662,10 @@ class teeLogger:
                 message = f'Deleting log dir {dirName} as it is older than {self.deleteLogAfterYears} years'
                 action = functools.partial(_remove_path, currentPath)
             elif kind != '.tar.xz' and age > compressAfter:
-                if dirName + '.tar.xz' in names:  # unpacked, perhaps one log only: compress_folder() would put it back
+                day = _log_dir_date_key(dirName)
+                # unpacked, perhaps one log only: compress_folder() would put it back. And a claim beside the two waits, as its day
+                # could not even be put back: each cleanup would pack it again, and leave that copy in it
+                if day in names and day + '.tar.xz' in names and (not kind or os.path.lexists(os.path.join(currentPath, day))):
                     self.info(f'Skipping {currentPath} as its archive is there', callerStackDepth=3)
                     continue
                 message = f'Compressing log dir {dirName} as it is older than {self.compressLogAfterMonths} months'

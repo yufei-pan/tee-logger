@@ -428,7 +428,29 @@ def test_a_day_that_is_there_twice_loses_neither(tmp_path, capsys, hard_links, c
     assert (day / "sample_2020-06-01.log").read_text() == "the claim's\n"
     assert not list(logs_dir.glob("*ing-*"))
     err = capsys.readouterr().err
-    assert err == f"[ERROR] Failed to compress folder {claim} due to 2020-06-01.tar.xz is there, with other logs in it\n"
+    assert err == f"[ERROR] Failed to compress folder {claim} due to 2020-06-01.tar.xz is there and differs, so both are kept\n"
+
+
+def test_a_claim_beside_the_archive_and_a_folder_of_its_day_waits(tmp_path, capsys):
+    # it could neither get the archive's name nor be put back: each cleanup packed it again, and left that copy in it
+    tl = make_tee_logger(tmp_path, programName="thrice", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "thrice_log"
+    day = _seed_day(logs_dir, "2020-06-01", text="the archive's")
+    assert compress_folder(str(day))
+    _seed_day(logs_dir, "2020-06-01", text="the folder's")
+    claim = logs_dir / "2020-06-01.compressing-99999"
+    _seed_day(claim, "2020-06-01", text="the claim's")
+    _backdate(claim, "2020-06-01")
+    before = sorted(logs_dir.rglob("2020-*"))
+    empty = logs_dir / "2020-06-01.compressing-99998"  # of a run that was killed as it had put its day back: this one goes
+    empty.mkdir()
+    _backdate(empty, "2020-06-01")
+    tl.cleanup_old_logs()
+    assert sorted(logs_dir.rglob("2020-*")) == before and capsys.readouterr().err == ""
+    shutil.rmtree(str(day))
+    tl.cleanup_old_logs()  # now it can be put back
+    close_tee_logger(tl)
+    assert not claim.exists() and (day / "sample_2020-06-01.log").read_text() == "the claim's\n"
 
 
 def test_of_two_that_archive_one_day_at_once_neither_replaces_the_others_archive(tmp_path, monkeypatch):
