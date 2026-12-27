@@ -245,7 +245,7 @@ def test_a_day_whose_log_changes_while_it_is_archived_is_put_back(tmp_path, monk
 
 
 @pytest.mark.parametrize("in_the_way", ["2019-01-01", "2019-01-01.tar.xz"])
-def test_a_day_that_can_be_neither_archived_nor_put_back_stays_in_its_claim(tmp_path, monkeypatch, in_the_way):
+def test_a_day_that_cannot_be_archived_is_put_back_or_else_stays_in_its_claim(tmp_path, monkeypatch, in_the_way):
     # a folder is there anew where the day is put back to, or where its archive goes
     logs = tmp_path / "logs"
     folder = _seed_day(logs, "2019-01-01", text="precious")
@@ -259,7 +259,9 @@ def test_a_day_that_can_be_neither_archived_nor_put_back_stays_in_its_claim(tmp_
 
     monkeypatch.setattr(Tee_Logger, "_write_archive", meanwhile)
     assert compress_folder(str(folder), disable_colors=True) is False
-    assert {b"precious\n", b"new\n"} <= {p.read_bytes() for p in logs.rglob("*.log")}
+    kept = folder if in_the_way != folder.name else next(logs.glob("*.compressing-*")) / folder.name
+    assert (kept / "sample_2019-01-01.log").read_text() == "precious\n"
+    assert (logs / in_the_way / f"sample_{in_the_way}.log").read_text() == "new\n"
 
 
 @pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="nothing to clear")
@@ -371,21 +373,87 @@ def test_compress_folder_missing_folder_writes_nothing(tmp_path):
     assert list(logs.iterdir()) == []
 
 
-@pytest.mark.parametrize("archived", [False, True])
-def test_cleanup_resumes_stale_compression_claim(tmp_path, archived):
+@pytest.fixture(params=["links", "no links"])
+def hard_links(request, monkeypatch):
+    """A log folder on a file system that has hard links, and on one that has none (FAT, some network ones)."""
+    if request.param == "no links":
+        def link(*args, **kwargs):
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+        monkeypatch.setattr(os, "link", link)
+
+
+@pytest.mark.parametrize("archive", [None, "its own", "another"])
+def test_cleanup_resumes_stale_compression_claim(tmp_path, capsys, hard_links, archive):
     name = "claim_stale"
     logs_dir = tmp_path / f"{name}_log"
     tl = make_tee_logger(tmp_path, programName=name, compressLogAfterMonths=1)
     claim = logs_dir / "2020-06-01.compressing-99999"
     _seed_day(claim, "2020-06-01", text="half-done")
     _backdate(claim, "2020-06-01")
-    if archived:  # a run that crashed with its archive in place: its claim is finished, not left alone as a day-folder is
-        (logs_dir / "2020-06-01.tar.xz").write_bytes(b"")
+    there = logs_dir / "2020-06-01.tar.xz"
+    if archive == "its own":  # a run that was killed with its archive in place: its claim is finished, not put back
+        shutil.copytree(str(claim / "2020-06-01"), str(tmp_path / "2020-06-01"))
+        assert compress_folder(str(tmp_path / "2020-06-01"))
+        (tmp_path / "2020-06-01.tar.xz").rename(there)
+    elif archive:
+        there.write_bytes(b"another")
     tl.cleanup_old_logs()
-    assert not claim.exists()
-    members = _archive_members(logs_dir / "2020-06-01.tar.xz")
-    assert members["2020-06-01/sample_2020-06-01.log"] == b"half-done\n"
     close_tee_logger(tl)
+    assert not claim.exists()
+    if archive == "another":
+        assert there.read_bytes() == b"another"
+        assert (logs_dir / "2020-06-01" / "sample_2020-06-01.log").read_text() == "half-done\n"
+    else:
+        assert _archive_members(there)["2020-06-01/sample_2020-06-01.log"] == b"half-done\n"
+        assert not (logs_dir / "2020-06-01").exists() and capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("claim_is", ["a day old", "new"])
+def test_a_day_that_is_there_twice_loses_neither(tmp_path, capsys, hard_links, claim_is):
+    # beside the claim that a killed cleanup left, a new folder of that day: put back by hand, or made under a clock that
+    # repeats the date. 6.59 archived both, and the second archive took the place of the first, whose logs were gone
+    tl = make_tee_logger(tmp_path, programName="twice", compressLogAfterMonths=1)
+    logs_dir = tmp_path / "twice_log"
+    day = _seed_day(logs_dir, "2020-06-01", text="the folder's")
+    claim = logs_dir / "2020-06-01.compressing-99999"
+    _seed_day(claim, "2020-06-01", text="the claim's")
+    if claim_is == "new":  # it waits for a day, while the folder is archived
+        tl.cleanup_old_logs()
+    _backdate(claim, "2020-06-01")
+    for _ in range(2):  # nothing more comes of the second one
+        tl.cleanup_old_logs()
+    close_tee_logger(tl)
+    assert _archive_members(logs_dir / "2020-06-01.tar.xz")["2020-06-01/sample_2020-06-01.log"] == b"the folder's\n"
+    assert (day / "sample_2020-06-01.log").read_text() == "the claim's\n"
+    assert not list(logs_dir.glob("*ing-*"))
+    err = capsys.readouterr().err
+    assert err == f"[ERROR] Failed to compress folder {claim} due to 2020-06-01.tar.xz is there, with other logs in it\n"
+
+
+def test_of_two_that_archive_one_day_at_once_neither_replaces_the_others_archive(tmp_path, monkeypatch):
+    # one has the folder, the other the claim beside it: the second archive is put in place just before the first would be
+    folder = _seed_day(tmp_path, "2020-06-01", text="the folder's")
+    claim = tmp_path / "2020-06-01.compressing-99999"
+    _seed_day(claim, "2020-06-01", text="the claim's")
+    second = []
+
+    def just_before(real):
+        def call(src, dst, **kwargs):
+            if str(dst).endswith(".tar.xz") and not second:
+                second.append(None)
+                with monkeypatch.context() as patch:
+                    patch.setattr(os, "getpid", lambda: 4242)  # it is another program's
+                    second[0] = compress_folder(str(claim), disable_colors=True)
+            return real(src, dst, **kwargs)
+        return call
+
+    monkeypatch.setattr(os, "link", just_before(os.link))
+    monkeypatch.setattr(os, "replace", just_before(os.replace))
+    assert [compress_folder(str(folder), disable_colors=True)] + second == [False, True]
+    assert _archive_members(tmp_path / "2020-06-01.tar.xz")["2020-06-01/sample_2020-06-01.log"] == b"the claim's\n"
+    assert (folder / "sample_2020-06-01.log").read_text() == "the folder's\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["2020-06-01", "2020-06-01.tar.xz"]
 
 
 @pytest.mark.parametrize("archived", [False, True])
@@ -679,7 +747,7 @@ def test_the_cleanups_lines_go_to_stderr(tmp_path, capsys, suppressed):
 
 @pytest.fixture
 def record_compression():
-    """Start recording fsync, the archive's rename, the one for deletion and rmtree, still running each for real.
+    """Start recording fsync, how the archive gets its name, the rename for deletion and rmtree, still running each for real.
 
     ``start(parent, fsync_errors)`` returns the event list; ``parent`` is the folder holding the archive,
     so a directory fsync is "fsync-dir" for it and "fsync-other-dir" for any other directory.
@@ -690,7 +758,7 @@ def record_compression():
 
     def start(parent, fsync_errors=None):
         events = []
-        real_fsync, real_replace, real_rmtree = os.fsync, os.replace, shutil.rmtree
+        real_fsync, real_link, real_replace, real_rmtree = os.fsync, os.link, os.replace, shutil.rmtree
 
         def fsync(fd):
             info = os.fstat(fd)
@@ -705,9 +773,13 @@ def record_compression():
                 raise OSError(fsync_errors[kind], os.strerror(fsync_errors[kind]))
             return real_fsync(fd)
 
+        def link(src, dst, **kwargs):
+            real_link(src, dst, **kwargs)
+            events.append("named")
+
         def replace(src, dst, **kwargs):
             if str(dst).endswith(".tar.xz"):
-                events.append("replace")
+                events.append("named")
             elif ".deleting-" in str(dst):
                 events.append("rename-to-deleting")
             return real_replace(src, dst, **kwargs)
@@ -717,6 +789,7 @@ def record_compression():
             return real_rmtree(path, *args, **kwargs)
 
         mp.setattr(Tee_Logger.os, "fsync", fsync)
+        mp.setattr(Tee_Logger.os, "link", link)
         mp.setattr(Tee_Logger.os, "replace", replace)
         mp.setattr(Tee_Logger.shutil, "rmtree", rmtree)
         return events
@@ -729,10 +802,10 @@ def record_compression():
 
 # Windows cannot open a directory to sync it, so there the directory fsync is skipped.
 _DIR_SYNC = ["fsync-dir"] if os.name != "nt" else []
-_ORDER = ["fsync-file", "replace"] + _DIR_SYNC + ["rename-to-deleting", "rmtree"]
+_ORDER = ["fsync-file", "named"] + _DIR_SYNC + ["rename-to-deleting", "rmtree"]
 
 
-def test_compress_folder_syncs_archive_before_replace_and_directory_before_removal(tmp_path, record_compression, archiver):
+def test_compress_folder_syncs_archive_before_it_has_its_name_and_directory_before_removal(tmp_path, record_compression, archiver, hard_links):
     logs = tmp_path / "logs"
     folder = _seed_day(logs, "2019-01-01", text="precious")
     events = record_compression(logs)
@@ -751,7 +824,7 @@ def test_compress_folder_archive_fsync_error_puts_the_folder_back(tmp_path, reco
     folder = _seed_day(logs, "2019-01-01", text="precious")
     events = record_compression(logs, {"file": errno.EIO})
     assert compress_folder(str(folder), disable_colors=True) is False
-    assert "replace" not in events and "rename-to-deleting" not in events
+    assert "named" not in events and "rename-to-deleting" not in events
     assert (folder / "sample_2019-01-01.log").read_text() == "precious\n"
     assert sorted(p.name for p in logs.iterdir()) == ["2019-01-01"]  # no archive, no claim, no temp file
     assert "Failed to compress folder" in capsys.readouterr().err

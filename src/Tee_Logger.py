@@ -513,6 +513,27 @@ class _Folder:
     def move(self, name, to, newName):
         os.replace(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd)
 
+    def place(self, name, to, newName):
+        """Give the file ``name`` the name ``newName`` in ``to``. One there with other content is never replaced: it raises then.
+
+        ``name`` may stay as a second name: the caller removes this folder.
+        """
+        try:  # fails where the name is taken, at that very moment too; ``move()`` would take it from the other file
+            os.link(self.at(name), to.at(newName), src_dir_fd=self.fd, dst_dir_fd=to.fd, follow_symlinks=False)
+            return
+        except FileExistsError:
+            pass
+        except Exception:  # no hard links here (FAT, some network file systems): only another program at this very moment is not seen
+            if newName not in to.names():
+                self.move(name, to, newName)
+                return
+        with self.open(name, 'rb') as ours, to.open(newName, 'rb') as there:
+            one = other = b'-'
+            while one and one == other:
+                one, other = ours.read(1 << 20), there.read(1 << 20)
+        if one != other:
+            raise OSError(f'{newName} is there, with other logs in it')
+
 def _acl(fd, need):
     """Whom the ACL of an open file or folder names, its own group too, and whether each has the rights ``need``."""
     try:
@@ -638,16 +659,17 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     The folder is first claimed by moving it into ``YYYY-MM-DD.compressing-<pid>/``.
     That rename is atomic, so two processes cleaning up at once never archive the
     same folder. The archive is written to a temporary file inside the claim and
-    renamed into place, over one that is there, only once complete; only then is the
-    claim removed (via a ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the
-    folder is moved back. ``folderPath`` may also be a claim a crashed process left behind.
+    gets its name only once complete; only then is the claim removed (via a
+    ``YYYY-MM-DD.deleting-<pid>`` rename). If anything fails, the folder is moved back.
+    An archive that is there is never replaced: if it holds other logs, the folder is
+    moved back too. ``folderPath`` may also be a claim a crashed process left behind.
 
     The logs are removed only after the archive's data and its name are on disk: the
-    temporary archive is fsynced before it is renamed into place, and the directory
-    is fsynced after. A rename does not flush the file's data, so without that a
-    crash soon after could leave an empty archive and no logs. If the directory sync
-    fails, the claim is left as it is; a stale claim is taken over by a later
-    cleanup, which archives the folder again.
+    temporary archive is fsynced before it gets its name, and the directory is fsynced
+    after. A new name does not flush the file's data, so without that a crash soon after
+    could leave an empty archive and no logs. If the directory sync fails, the claim is
+    left as it is; a stale claim is taken over by a later cleanup, which archives the
+    folder again.
 
     A symbolic link in the folder is stored as a link, and nothing behind one is read or
     moved, whoever puts it there and whenever (except on Windows). The compression is
@@ -692,12 +714,13 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
                 if day in claim.names():
                     try:
                         _write_archive(claim, day, tmpArchive, mode)
+                        # the archive of a run that was killed before it could remove its claim is as good; any other one is of other logs
+                        claim.place(tmpArchive, logs, archive)
                     except Exception as e:
                         _report(f'Failed to compress folder {folderPath} due to {str(e) or repr(e)}', 'error', disable_colors)
                         claim.move(day, logs, day)  # so a later run can retry
                         shutil.rmtree(claim.name, ignore_errors=True)
                         return False
-                    claim.move(tmpArchive, logs, archive)
                     if _HOLDS_FOLDERS:  # (Windows cannot open a folder to sync it)
                         _fsync(logs.fd)  # an OSError here leaves the claim, with the logs in it
                 archived = archive in logs.names()  # not for a run that ended before it moved the day into its claim
