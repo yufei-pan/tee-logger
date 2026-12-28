@@ -98,8 +98,8 @@ entries go last, in the same commit as the change:
 - Lesson: a result takes its name by a call that fails where the name is taken (a hard link, an exclusive create): a look and then a rename replaces what came in between. And what is there already is one's own earlier try only where it holds the same.
 
 ## 2026-12-28 tee-logger: A name in a listing
-- Changed: `compress_folder()` asks the file system whether a name is there; it looked for the name in a listing. A claim (`YYYY-MM-DD.compressing-<pid>`) without its day that holds anything but a cleanup's own temporary files is kept, and each cleanup says so, until it is older than `deleteLogAfterYears`. It was removed with all that was in it.
+- Changed: `compress_folder()` asks the file system whether a name is there, and a listing only where it says no; it went by the listing alone. A claim (`YYYY-MM-DD.compressing-<pid>`) without its day that holds anything but a cleanup's own temporary files is kept, and each cleanup says so, until it is older than `deleteLogAfterYears`. It was removed with all that was in it.
 - Why we had to change: a file system may list a name in another form than the one it was made with (HFS+ takes an accent apart; FAT and SMB servers can change case or an ending), and still opens it by either. Found by reading and run on a real HFS+ volume.
 - Original design was wrong because: it took "not in the listing" for "not there", in the step before a removal.
 - What it costs: a claim that holds something else is reported at each cleanup until somebody looks.
-- Lesson: ask the file system for a name, never look for it in a listing. What a cleanup does not know as its own it keeps and names, never removes.
+- Lesson: a name that a listing lacks may still be there in another form: ask the file system for it. "Not there" counts only where the listing agrees, as Windows says it of a share that is away for a moment, too. And what a claim without its day holds besides a cleanup's own files is kept and named, not removed.
