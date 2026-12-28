@@ -109,11 +109,12 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
     """Return a fixed-width ``filename:line`` label for log records.
 
     A long module name is shortened to fit, by its words (camel case, ``_``, ``-``), then cut.
-    The line number is always whole.
+    The line number is always whole. ``?`` stands for a name or a number that there is none of, as in a
+    record that a program built itself.
 
     Args:
-        filename: Source file name (extension is stripped).
-        lineNumber: Line number in that file.
+        filename: Source file name (extension is stripped), or ``None``.
+        lineNumber: Line number in that file, or ``None``.
         target_length: Total width of the returned label; a line number that does not fit makes it wider.
 
     Returns:
@@ -126,7 +127,7 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         'Tee_Logger:357 '
     """
     # Remove all extensions from the filename
-    filename = re.sub(r'\.[^.]*$', '', filename)
+    filename = re.sub(r'\.[^.]*$', '', filename or '?')
     def abbreviate_last_word(name):
         # Split the filename into parts by delimiters and camel case
         parts = re.split(r'([A-Z][a-z]*|[_\- ])', name)
@@ -142,7 +143,7 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         if len(parts) > 1:
             return ''.join(parts[:-1])
         return name
-    lineNumberStr = str(int(lineNumber))
+    lineNumberStr = '?' if lineNumber is None else str(int(lineNumber))
     fileNameMaxLen = max(target_length - len(lineNumberStr) - 1, 0)
     # Continue abbreviating until the filename is under the max length
     while len(filename) > fileNameMaxLen:

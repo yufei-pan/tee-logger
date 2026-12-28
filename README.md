@@ -200,6 +200,7 @@ CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` containe
 
 - **Upgrade if your code calls `compress_folder()` itself** on folders it names, above all on a Mac, a FAT or an SMB volume: a folder is removed only once its logs are in an archive, and no archive is replaced, however the file system writes the names. The cleanup that `teeLogger` runs works on date names and needs nothing.
 - A `YYYY-MM-DD.compressing-<pid>` without its day's folder is removed only when all in it is a cleanup's own temporary files. Else it is kept, and each cleanup says so on stderr: move what is in it where you want it, and remove it.
+- A record that a program builds itself without a file name or a line number (`logging.LogRecord(..., None, None, ...)`) is written with `?` in their place, where it raised a `TypeError` in the program. Nothing to change.
 
 ## Upgrading to 6.60 from 6.59
 
