@@ -196,6 +196,11 @@ python src/Tee_Logger.py -V
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
 
+## Upgrading to 6.61 from 6.60
+
+- **Upgrade if your code calls `compress_folder()` itself** on folders it names, above all on a Mac, a FAT or an SMB volume: a folder is removed only once its logs are in an archive, and no archive is replaced, however the file system writes the names. The cleanup that `teeLogger` runs works on date names and needs nothing.
+- A `YYYY-MM-DD.compressing-<pid>` without its day's folder is removed only when all in it is a cleanup's own temporary files. Else it is kept, and each cleanup says so on stderr: move what is in it where you want it, and remove it.
+
 ## Upgrading to 6.60 from 6.59
 
 - A day that was there twice could lose the logs of one of the two. Beside the `2025-06-01.compressing-<pid>` that a killed cleanup had left, there was a new `2025-06-01`: put back by hand, or made under a clock that repeated the date. Up to 6.59 both were archived under one name, and the second archive replaced the first. To tell: your logs have `Compressing log dir 2025-06-01 as …` twice, then `Compressing log dir 2025-06-01.compressing-…`; `tar -tvf` shows what is left. Now an archive is never replaced: the second folder stays beside it until it is old enough to be deleted (a line on stderr, or `Skipping ... as its archive is there` in the log, names it). Nothing to change.
