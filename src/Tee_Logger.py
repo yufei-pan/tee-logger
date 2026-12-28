@@ -472,8 +472,8 @@ class _Folder:
         """Whether ``name`` is here. The file system is asked for it: a listing may give the name in another form (HFS+, FAT, SMB)."""
         try:
             os.stat(self.at(name), dir_fd=self.fd, follow_symlinks=False)
-        except FileNotFoundError:  # no other error says that it is not here
-            return False
+        except FileNotFoundError:  # no other error says that it is not here; Windows says this of a share that is away, too
+            return name in self.names()
         return True
 
     def open(self, name, how, mode=0o666):
@@ -697,8 +697,8 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
                         return False
                     if _HOLDS_FOLDERS:  # (Windows cannot open a folder to sync it)
                         _fsync(logs.fd)  # an OSError here leaves the claim, with the logs in it
-                # without the day, only the files of a run that put it back go with the claim
-                elif not all(left.startswith(day + '.compressing-') for left in claim.names()):
+                # without the day, only the files of a run that put it back go with the claim (the second name is that of 6.56 and older)
+                elif not all(left.startswith((day + '.compressing-', day + '.tar.xz.tmp')) for left in claim.names()):
                     raise OSError(f'{claim.name} holds what was not archived, so it is kept')
                 archived = logs.has(archive)  # not for a run that ended before it moved the day into its claim
             logs.move(claimName, logs, deleting)

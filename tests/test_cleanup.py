@@ -513,8 +513,8 @@ def test_a_folder_is_archived_whatever_form_a_listing_gives_its_name_in(tmp_path
 def test_a_claim_without_its_day_goes_only_when_all_in_it_is_a_runs_own(tmp_path, capsys, left):
     claim = tmp_path / "2020-06-01.compressing-99999"
     claim.mkdir()
-    for ending in (".tmp", ".tmp.mode", ".tmp.tar"):  # of a run that had put its day back
-        (claim / ("2020-06-01.compressing-7" + ending)).write_bytes(b"part")
+    for own in ("compressing-7.tmp", "compressing-7.tmp.mode", "compressing-7.tmp.tar", "tar.xz.tmp"):  # the last one of 6.56 or older
+        (claim / ("2020-06-01." + own)).write_bytes(b"part")
     if left == "something else":
         (claim / "not the day").mkdir()
         (claim / "not the day" / "a.log").write_bytes(b"precious")
@@ -541,6 +541,29 @@ def test_a_claim_that_cannot_be_read_is_not_taken_for_an_empty_one(tmp_path, mon
         assert compress_folder(str(folder), disable_colors=True) is False
     assert _held(tmp_path) == [b"precious\n"]
     assert f"Failed to compress folder {folder} due to" in capsys.readouterr().err  # (which of a machine's log folders)
+
+
+@pytest.mark.parametrize("error", ["ENOENT", "ESTALE"])
+def test_an_archive_is_not_replaced_where_the_look_for_it_fails(tmp_path, monkeypatch, error):
+    # Windows says "not found" of a network share that is away for a moment, too
+    folder = _seed_day(tmp_path, "2020-06-01", text="precious")
+    (tmp_path / "2020-06-01.tar.xz").write_bytes(b"another")
+    real_stat = os.stat
+
+    def link(*args, **kwargs):
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    def away(path, *args, **kwargs):
+        if str(path).endswith(".tar.xz"):
+            raise OSError(getattr(errno, error), os.strerror(getattr(errno, error)))
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link)
+        patch.setattr(os, "stat", away)
+        assert compress_folder(str(folder), disable_colors=True) is False
+    assert (tmp_path / "2020-06-01.tar.xz").read_bytes() == b"another"
+    assert (folder / "sample_2020-06-01.log").read_text() == "precious\n"
 
 
 def test_cleanup_leaves_fresh_claim_alone(tmp_path):
