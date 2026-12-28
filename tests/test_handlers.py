@@ -299,6 +299,20 @@ def test_the_stderr_fallback_writes_a_record_and_its_line_end_at_once(tmp_path, 
     assert "a line\n" in lines[0] and lines[1].endswith("ZeroDivisionError: division by zero\n"), writes
 
 
+def test_a_record_without_a_file_name_or_a_line_number_is_written_with_a_sign_for_it(tmp_path):
+    # one that a program builds itself and hands to the logger: up to 6.60 it got a TypeError
+    tl = make_tee_logger(tmp_path, programName="bare")
+    name = tl.logger.name
+    tl.logger.handle(logging.LogRecord(name, logging.INFO, None, None, "neither", None, None))
+    tl.logger.handle(logging.LogRecord(name, logging.INFO, "/srv/job.py", None, "no line", None, None))
+    tl.logger.handle(logging.LogRecord(name, logging.INFO, None, 7, "no file", None, None))
+    tl.logger.handle(logging.makeLogRecord({"msg": "from a dict", "levelno": logging.WARNING, "levelname": "WARNING"}))
+    close_tee_logger(tl)
+    text = read_log_text(find_log_files(tmp_path / "bare_log")[-1])
+    for caller, message in (("?:?", "neither"), ("job:?", "no line"), ("?:7", "no file"), ("?:0", "from a dict")):
+        assert "[{}] {}\n".format(caller.ljust(15), message) in text
+
+
 # --- a text-mode plain log (binary_mode=False) is encoded in emit() and written unbuffered (6.49) ---
 
 @pytest.mark.parametrize("binary_mode", [True, False])

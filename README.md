@@ -150,7 +150,7 @@ Folders with a file modified in the last 24 hours are left alone, in case anothe
 
 Nobody can read an archive who could not read every log and folder in it (except on Windows): one log of mode `0600` among open ones closes the whole archive to all but its owner. Of ACLs only Linux's POSIX ones count, not those of macOS or NFSv4: what only such an ACL closes, close by its mode too. Where `chmod` takes a file's NFSv4 ACL away (GPFS by default), an archive has none. When root archives a day that is one user's, and the archive is not open to all, it goes to that user. (No archive is given to id 65534, which is `nobody` or `nogroup`.) Users and groups that a rootless container or a systemd unit with `PrivateUsers=yes` shows as one `nobody` count as one: `chmod 600` a log that only some of them may read. Nobody else can give a file away: in a log folder that several users share, an archive of closed logs belongs to the user whose program made it, and the others read it through the group, where all that is closed in it has one group that may read it, the program's umask and `log_dir_mode` let that group read, and that user is in this group or the log folder is setgid to it. Where an ACL does not let the same people read all that is closed in the day, and new files in the log folder, the archive stays its owner's alone.
 
-Compression runs in the program itself, with Python's `lzma`: on one core, with about 110 MB of memory. Real logs went at 5 to 50 MB a second, so a day of 500 MB takes 10 seconds to 2 minutes. A Python built without `lzma` uses the system's `xz`, and free disk space for the day's size. A symbolic link in a day's folder is stored as a link, and a cleanup reads, moves and writes nothing behind one in the log folder, whoever puts it there and whenever (except on Windows).
+Compression runs in the program itself, with Python's `lzma`: on one core, with about 110 MB of memory. Real logs went at 5 to 50 MB a second, so a day of 500 MB takes 10 seconds to 2 minutes. With gevent's patched threads (`monkey.patch_all()`), the event loop stands still for that long: set `compressLogAfterMonths=0` there, and compress from a program without the patch. A Python built without `lzma` uses the system's `xz`, and free disk space for the day's size. A symbolic link in a day's folder is stored as a link, and a cleanup reads, moves and writes nothing behind one in the log folder, whoever puts it there and whenever (except on Windows).
 
 Archiving is safe against crashes and concurrent cleanups: the folder is first renamed to `YYYY-MM-DD.compressing-<pid>/`, the archive is written to a temporary file, flushed to disk (fsync) and given its name, the directory is flushed too, and only then is the folder deleted. If archiving or the flush of the archive fails, or the day has an archive by then that differs, the folder is put back; if the directory flush fails, the claim stays with the logs in it; a claim left by a crashed process is picked up again after 24 hours, or, where its day has both an archive and a folder, once that folder is gone.
 
@@ -195,6 +195,12 @@ python src/Tee_Logger.py -V
 ```
 
 CI runs on Python 3.9, 3.11, 3.12, and 3.14, plus 3.6 in a `python:3.6` container.
+
+## Upgrading to 6.61 from 6.60
+
+- **Upgrade if your code calls `compress_folder()` itself** on folders it names, above all on a Mac, a FAT or an SMB volume: a folder is removed only once its logs are in an archive, and no archive is replaced, however the file system writes the names (on one without hard links, two cleanups at the same instant still can). The cleanup that `teeLogger` runs works on date names and needs nothing.
+- A `YYYY-MM-DD.compressing-<pid>` without its day's folder is removed only when all in it is a cleanup's own temporary files. Else it is kept, and each cleanup says so on stderr, until it is older than `deleteLogAfterYears` and is deleted like any other day: move what is in it where you want it, and remove it.
+- A record that a program builds itself without a file name or a line number (`logging.LogRecord(..., None, None, ...)`) is written with `?` in their place, where it raised a `TypeError` in the program. Nothing to change.
 
 ## Upgrading to 6.60 from 6.59
 

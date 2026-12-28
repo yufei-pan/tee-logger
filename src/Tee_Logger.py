@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.60'
+version = '6.61'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
@@ -109,11 +109,12 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
     """Return a fixed-width ``filename:line`` label for log records.
 
     A long module name is shortened to fit, by its words (camel case, ``_``, ``-``), then cut.
-    The line number is always whole.
+    The line number is always whole. ``?`` stands for a name or a number that there is none of, as in a
+    record that a program built itself.
 
     Args:
-        filename: Source file name (extension is stripped).
-        lineNumber: Line number in that file.
+        filename: Source file name (extension is stripped), or ``None``.
+        lineNumber: Line number in that file, or ``None``.
         target_length: Total width of the returned label; a line number that does not fit makes it wider.
 
     Returns:
@@ -126,7 +127,7 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         'Tee_Logger:357 '
     """
     # Remove all extensions from the filename
-    filename = re.sub(r'\.[^.]*$', '', filename)
+    filename = re.sub(r'\.[^.]*$', '', filename or '?')
     def abbreviate_last_word(name):
         # Split the filename into parts by delimiters and camel case
         parts = re.split(r'([A-Z][a-z]*|[_\- ])', name)
@@ -142,7 +143,7 @@ def abbreviate_filename(filename,lineNumber, target_length=15):
         if len(parts) > 1:
             return ''.join(parts[:-1])
         return name
-    lineNumberStr = str(int(lineNumber))
+    lineNumberStr = '?' if lineNumber is None else str(int(lineNumber))
     fileNameMaxLen = max(target_length - len(lineNumberStr) - 1, 0)
     # Continue abbreviating until the filename is under the max length
     while len(filename) > fileNameMaxLen:
@@ -467,6 +468,14 @@ class _Folder:
     def names(self):
         return sorted(os.listdir(self.name if self.fd is None else self.fd))
 
+    def has(self, name):
+        """Whether ``name`` is here. The file system is asked for it: a listing may give the name in another form (HFS+, FAT, SMB)."""
+        try:
+            os.stat(self.at(name), dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:  # no other error says that it is not here; Windows says this of a share that is away, too
+            return name in self.names()
+        return True
+
     def open(self, name, how, mode=0o666):
         """Open a file: ``how`` is ``'rb'``, or ``'xb+'`` for one made here, never one that is there."""
         flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)  # (a pipe put in a log's place does not block)
@@ -488,7 +497,7 @@ class _Folder:
         except FileExistsError:
             pass
         except Exception:  # no hard links here (FAT, some network file systems): only another program at this very moment is not seen
-            if newName not in to.names():
+            if not to.has(newName):
                 self.move(name, to, newName)
                 return
         with self.open(name, 'rb') as ours, to.open(newName, 'rb') as there:
@@ -633,7 +642,8 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
     after. A new name does not flush the file's data, so without that a crash soon after
     could leave an empty archive and no logs. If the directory sync fails, the claim is
     left as it is; a stale claim is taken over by a later cleanup, which archives the
-    folder again.
+    folder again. A claim without the folder in it that holds more than a run's own
+    temporary files is not removed: it is kept, and reported.
 
     A symbolic link in the folder is stored as a link, and nothing behind one is read or
     moved, whoever puts it there and whenever (except on Windows). The compression is
@@ -675,7 +685,7 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
                     except OSError:
                         os.rmdir(logs.at(claimName), dir_fd=logs.fd)
                         return False  # already gone, or another process claimed it first
-                if day in claim.names():
+                if claim.has(day):
                     try:
                         _write_archive(claim, day, tmpArchive, mode)
                         # the archive of a run that was killed before it could remove its claim is as good; any other one is of other logs
@@ -687,7 +697,10 @@ def compress_folder(folderPath, disable_colors=..., mode=0o777):
                         return False
                     if _HOLDS_FOLDERS:  # (Windows cannot open a folder to sync it)
                         _fsync(logs.fd)  # an OSError here leaves the claim, with the logs in it
-                archived = archive in logs.names()  # not for a run that ended before it moved the day into its claim
+                # without the day, only the files of a run that put it back go with the claim (the second name is that of 6.56 and older)
+                elif not all(left.startswith((day + '.compressing-', day + '.tar.xz.tmp')) for left in claim.names()):
+                    raise OSError(f'{claim.name} holds what was not archived, so it is kept')
+                archived = logs.has(archive)  # not for a run that ended before it moved the day into its claim
             logs.move(claimName, logs, deleting)
         shutil.rmtree(os.path.join(parent, deleting), ignore_errors=True)
         return archived

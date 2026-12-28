@@ -9,6 +9,7 @@ import sys
 import tarfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from unittest import mock
 
@@ -488,23 +489,81 @@ def test_a_claim_with_no_day_in_it_is_removed_and_no_archive_is_claimed_for_it(t
     assert [(p.name, p.read_bytes()) for p in tmp_path.iterdir()] == [("2020-06-01.tar.xz", b"whole")] * archived
 
 
+# HFS+ lists an accented letter as two characters; FAT and SMB keep no dot at a name's end
+_LISTED = {"caf\u00e9": lambda name: unicodedata.normalize("NFD", name), "logs.": lambda name: name.rstrip(".")}
+
+
+@pytest.mark.parametrize("name", sorted(_LISTED))
+def test_a_folder_is_archived_whatever_form_a_listing_gives_its_name_in(tmp_path, monkeypatch, hard_links, name):
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "a.log").write_bytes(b"first\n")
+    real_listdir = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda where: [_LISTED[name](entry) for entry in real_listdir(where)])
+    assert compress_folder(str(folder), disable_colors=True) is True
+    archive = tmp_path / (name + ".tar.xz")
+    assert _archive_members(archive)[name + "/a.log"] == b"first\n"
+    folder.mkdir()  # another folder of that name: it does not get the first one's archive
+    (folder / "a.log").write_bytes(b"second\n")
+    assert compress_folder(str(folder), disable_colors=True) is False
+    assert _archive_members(archive)[name + "/a.log"] == b"first\n" and (folder / "a.log").read_bytes() == b"second\n"
+
+
+@pytest.mark.parametrize("left", ["a run's own files", "something else"])
+def test_a_claim_without_its_day_goes_only_when_all_in_it_is_a_runs_own(tmp_path, capsys, left):
+    claim = tmp_path / "2020-06-01.compressing-99999"
+    claim.mkdir()
+    for own in ("compressing-7.tmp", "compressing-7.tmp.mode", "compressing-7.tmp.tar", "tar.xz.tmp"):  # the last one of 6.56 or older
+        (claim / ("2020-06-01." + own)).write_bytes(b"part")
+    if left == "something else":
+        (claim / "not the day").mkdir()
+        (claim / "not the day" / "a.log").write_bytes(b"precious")
+    assert compress_folder(str(claim), disable_colors=True) is False
+    err = capsys.readouterr().err
+    if left == "something else":
+        assert b"precious" in _held(tmp_path) and "holds what was not archived, so it is kept" in err
+    else:
+        assert list(tmp_path.iterdir()) == [] and err == ""
+
+
 def test_a_claim_that_cannot_be_read_is_not_taken_for_an_empty_one(tmp_path, monkeypatch, capsys):
     # a network file system's "Stale file handle", say: 6.56 removed the claim, with the day in it
     folder = _seed_day(tmp_path / "logs", "2020-06-01", text="precious")
-    real_listdir = os.listdir
+    real_stat = os.stat
 
-    def stale(where):
-        names = real_listdir(where)
-        if "2020-06-01" in names:  # the claim, by then; the log folder can be read
+    def stale(path, *args, **kwargs):
+        if path == "2020-06-01" and kwargs.get("dir_fd") is not None:  # the day, asked for in the claim
             raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
-        return names
+        return real_stat(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "listdir", stale)
-        patch.setattr(os.path, "isdir", lambda path: False)  # which says no more of an error
+        patch.setattr(os, "stat", stale)
         assert compress_folder(str(folder), disable_colors=True) is False
     assert _held(tmp_path) == [b"precious\n"]
     assert f"Failed to compress folder {folder} due to" in capsys.readouterr().err  # (which of a machine's log folders)
+
+
+@pytest.mark.parametrize("error", ["ENOENT", "ESTALE"])
+def test_an_archive_is_not_replaced_where_the_look_for_it_fails(tmp_path, monkeypatch, error):
+    # Windows says "not found" of a network share that is away for a moment, too
+    folder = _seed_day(tmp_path, "2020-06-01", text="precious")
+    (tmp_path / "2020-06-01.tar.xz").write_bytes(b"another")
+    real_stat = os.stat
+
+    def link(*args, **kwargs):
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    def away(path, *args, **kwargs):
+        if str(path).endswith(".tar.xz"):
+            raise OSError(getattr(errno, error), os.strerror(getattr(errno, error)))
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link)
+        patch.setattr(os, "stat", away)
+        assert compress_folder(str(folder), disable_colors=True) is False
+    assert (tmp_path / "2020-06-01.tar.xz").read_bytes() == b"another"
+    assert (folder / "sample_2020-06-01.log").read_text() == "precious\n"
 
 
 def test_cleanup_leaves_fresh_claim_alone(tmp_path):

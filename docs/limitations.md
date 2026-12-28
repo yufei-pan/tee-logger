@@ -280,3 +280,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody finds one job's lines in another's log.
 - Approved: chief's decision C1463, 2026-12-25, not the user's words. To undo, the user says: "a forked worker opens the log of the logger it
   is handed".
+
+### Under gevent a cleanup's compression holds the event loop
+- Kind: known limitation
+- What the operator sees: in a program with gevent's patched threads (`monkey.patch_all()`), nothing else runs while a day's logs are
+  compressed: 103 seconds for a day of 100 MB on a busy machine. Up to 6.56 the loop stood still for 0.1 second at most.
+- The way out: `compressLogAfterMonths=0` in that program, and `compress_folder()` from one without the patch.
+- Why: since 6.57 the archive is made in the program itself, by a thread, and gevent's threads take turns only where they wait.
+- Revisit when: somebody runs it under gevent.
+- Approved: chief's decision C1713, 2026-12-28, not the user's words. To undo, the user says: "let the loop run between the pieces of an
+  archive".
