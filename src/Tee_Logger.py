@@ -45,7 +45,7 @@ import time
 import traceback
 import weakref
 
-version = '6.60'
+version = '6.61'
 __version__ = version
 
 __author__ = 'Yufei Pan (pan@zopyr.us)'
